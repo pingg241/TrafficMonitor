@@ -470,13 +470,20 @@ pub const Smoke = struct {
             13 => s.waitForReattach(app),
             14 => {
                 const tb = app.taskbar;
+                // What the window last saw as the list's full size: explorer
+                // keeps laying the taskbar out after a restart (tray icons
+                // come back), so the size seen when it re-attached is stale.
+                if (tb) |t| if (t.mode == .classic and t.list_full != null) {
+                    s.tb_list = t.list;
+                    s.tb_list_full = t.list_full;
+                };
                 app.settings.show_taskbar_wnd = false;
                 app.updateTaskbar();
                 s.check(app.taskbar == null, "taskbar window closed", .{});
                 if (tb != null) if (s.tb_list) |list| {
                     if (w.IsWindow(list) != 0) {
                         const now = clientRectIn(list);
-                        s.check(std.meta.eql(now, s.tb_list_full.?), "task list has its full size back ({any})", .{now});
+                        s.check(std.meta.eql(now, s.tb_list_full.?), "task list has its full size back ({any}, want {any})", .{ now, s.tb_list_full.? });
                     }
                 };
             },
