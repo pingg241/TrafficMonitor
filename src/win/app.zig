@@ -1,0 +1,1117 @@
+//! The floating window, tray icon and context menu.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const w = @import("w32.zig");
+const L = w.L;
+const core = @import("core");
+const sys = @import("sys.zig");
+const platform = @import("platform.zig");
+const render = @import("render.zig");
+const units = core.units;
+const snap = core.snap;
+const i18n = core.i18n;
+const Settings = core.settings.Settings;
+const Edge = core.settings.Edge;
+const Rect = snap.Rect;
+
+const log = std.log.scoped(.app);
+
+pub const class_name = L("TrafficMonitorZigWnd");
+
+const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, _ };
+
+const WM_TRAY = w.WM_APP + 1;
+/// Sent by a second instance to bring this one forward.
+pub const WM_SHOW_EXISTING = w.WM_APP + 2;
+const GWLP_USERDATA: i32 = -21;
+
+const snap_threshold_dip = 12;
+const strip_dip = 4;
+const anim_ms = 180;
+const hide_delay_ms = 600;
+const history_save_interval_ns = 60 * std.time.ns_per_s;
+
+const Cmd = enum(u16) {
+    conn_auto = 100,
+    show_details,
+    show_graph,
+    always_on_top,
+    click_through,
+    lock_position,
+    snap_edges,
+    edge_hide,
+    unit_auto,
+    unit_kilo,
+    unit_mega,
+    unit_bits,
+    unit_short,
+    theme_system,
+    theme_dark,
+    theme_light,
+    hide_fullscreen,
+    autostart,
+    history,
+    conn_info,
+    toggle_window,
+    open_dir,
+    exit,
+    _,
+
+    const opacity_base = 200;
+    const opacity_steps = [_]u8{ 100, 90, 80, 70, 60, 50 };
+    const conn_base = 1000;
+};
+
+const Anim = struct { from: Rect, to: Rect, start_ns: u64 };
+const Drag = struct { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32, moved: bool = false };
+
+pub const App = struct {
+    gpa: Allocator,
+    io: Io,
+    hinst: w.HINSTANCE,
+    hwnd: ?w.HWND = null,
+    lang: i18n.Lang,
+
+    settings: Settings,
+    ini: core.ini.Ini,
+    dir: Io.Dir,
+    dir_path: []u8,
+
+    model: core.model.Model = .{},
+    sampler: sys.NetSampler = .{},
+    clock: sys.Clock,
+    renderer: render.Renderer,
+
+    dpi: u32 = w.USER_DEFAULT_SCREEN_DPI,
+    /// Position while shown; the window is elsewhere while hidden or moving.
+    shown: Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    current: Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    dock_edge: Edge = .none,
+    hidden: bool = false,
+    anim: ?Anim = null,
+    drag: ?Drag = null,
+    tracking_leave: bool = false,
+    in_menu: bool = false,
+    fullscreen_hidden: bool = false,
+
+    tray: w.NOTIFYICONDATAW = .{},
+    tray_added: bool = false,
+    msg_taskbar_created: u32 = 0,
+    icon: ?w.HICON = null,
+    icon_small: ?w.HICON = null,
+
+    dark: bool = true,
+    accent: u32 = 0xFF2F80ED,
+    last_history_save_ns: u64 = 0,
+    get_dpi_for_window: ?w.GetDpiForWindowFn = null,
+    menu_owner: ?w.HWND = null,
+
+    up_buf: [32]u8 = undefined,
+    down_buf: [32]u8 = undefined,
+    cpu_buf: [16]u8 = undefined,
+    mem_buf: [32]u8 = undefined,
+
+    pub fn init(gpa: Allocator, io: Io) !*App {
+        const hinst = w.GetModuleHandleW(null) orelse return error.NoModule;
+        const lang = i18n.fromLangId(w.GetUserDefaultUILanguage());
+
+        const dir_path = try platform.configDir(gpa, io);
+        errdefer gpa.free(dir_path);
+        var dir = try Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
+        errdefer dir.close(io);
+
+        var ini = core.store.loadIni(io, dir, gpa) catch |e| blk: {
+            log.warn("config.ini unreadable ({t}), using defaults", .{e});
+            break :blk core.ini.Ini.init(gpa);
+        };
+        errdefer ini.deinit();
+        const settings = Settings.load(&ini);
+
+        const today = sys.localDate();
+        var history = core.store.loadHistory(io, dir, gpa, today) catch |e| blk: {
+            log.warn("history unreadable ({t}), starting empty", .{e});
+            break :blk core.history.History{};
+        };
+        errdefer history.deinit(gpa);
+
+        const font = if (lang == .zh) L("Microsoft YaHei UI") else L("Segoe UI");
+        var renderer = try render.Renderer.init(font, 1);
+        errdefer renderer.deinit();
+
+        const app = try gpa.create(App);
+        app.* = .{
+            .gpa = gpa,
+            .io = io,
+            .hinst = hinst,
+            .lang = lang,
+            .settings = settings,
+            .ini = ini,
+            .dir = dir,
+            .dir_path = dir_path,
+            .clock = .init(),
+            .renderer = renderer,
+        };
+        app.model.history = history;
+        if (w.LoadLibraryW(L("user32.dll"))) |user32| {
+            app.get_dpi_for_window = @ptrCast(w.GetProcAddress(user32, "GetDpiForWindow"));
+        }
+        app.refreshTheme();
+        return app;
+    }
+
+    pub fn deinit(app: *App) void {
+        const gpa = app.gpa;
+        app.sampler.deinit(gpa);
+        app.model.deinit(gpa);
+        app.renderer.deinit();
+        app.ini.deinit();
+        app.dir.close(app.io);
+        gpa.free(app.dir_path);
+        if (app.icon) |i| _ = w.DestroyIcon(i);
+        if (app.icon_small) |i| _ = w.DestroyIcon(i);
+        gpa.destroy(app);
+    }
+
+    // --- Window creation ---------------------------------------------------
+
+    pub fn createWindow(app: *App) !void {
+        app.icon = @ptrCast(w.LoadImageW(app.hinst, 1, w.IMAGE_ICON, 0, 0, w.LR_DEFAULTCOLOR));
+        app.icon_small = @ptrCast(w.LoadImageW(app.hinst, 1, w.IMAGE_ICON, w.GetSystemMetrics(w.SM_CXSMICON), w.GetSystemMetrics(w.SM_CYSMICON), w.LR_DEFAULTCOLOR));
+        const wc: w.WNDCLASSEXW = .{
+            .style = w.CS_DBLCLKS,
+            .lpfnWndProc = wndProc,
+            .hInstance = app.hinst,
+            .hIcon = app.icon,
+            .hIconSm = app.icon_small,
+            .hCursor = w.LoadCursorW(null, w.IDC_ARROW),
+            .lpszClassName = class_name,
+        };
+        if (w.RegisterClassExW(&wc) == 0) return error.RegisterClass;
+        // Popup menus need a foreground owner to close when the user
+        // clicks elsewhere, and the floating window must never take the
+        // focus (WS_EX_NOACTIVATE). So menus get a hidden window of their
+        // own.
+        const owner_class = L("TrafficMonitorZigMenuOwner");
+        const owner_wc: w.WNDCLASSEXW = .{ .lpfnWndProc = ownerProc, .hInstance = app.hinst, .lpszClassName = owner_class };
+        if (w.RegisterClassExW(&owner_wc) != 0) {
+            app.menu_owner = w.CreateWindowExW(w.WS_EX_TOOLWINDOW, owner_class, L(""), w.WS_POPUP, 0, 0, 0, 0, null, null, app.hinst, null);
+        }
+        app.msg_taskbar_created = w.RegisterWindowMessageW(L("TaskbarCreated"));
+
+        const size = app.sizeForDpi(w.USER_DEFAULT_SCREEN_DPI);
+        const hwnd = w.CreateWindowExW(
+            w.WS_EX_LAYERED | w.WS_EX_TOOLWINDOW | w.WS_EX_NOACTIVATE,
+            class_name,
+            i18n.get(app.lang, .app_name),
+            w.WS_POPUP,
+            0,
+            0,
+            size[0],
+            size[1],
+            null,
+            null,
+            app.hinst,
+            app,
+        ) orelse return error.CreateWindow;
+        app.hwnd = hwnd;
+
+        app.placeInitially();
+        app.applyStyles();
+        app.sample();
+        app.addTray();
+        _ = w.SetTimer(hwnd, @intFromEnum(Timer.sample), app.settings.monitor_time_span, null);
+        _ = w.SetTimer(hwnd, @intFromEnum(Timer.housekeeping), 2000, null);
+        if (!app.settings.hide_main_window) _ = w.ShowWindow(hwnd, w.SW_SHOWNOACTIVATE);
+        if (app.dock_edge != .none) app.scheduleHide();
+    }
+
+    fn windowDpi(app: *App) u32 {
+        if (app.get_dpi_for_window) |f| {
+            const d = f(app.hwnd.?);
+            if (d != 0) return d;
+        }
+        const dc = w.GetDC(null) orelse return w.USER_DEFAULT_SCREEN_DPI;
+        defer _ = w.ReleaseDC(null, dc);
+        return @intCast(w.GetDeviceCaps(dc, w.LOGPIXELSY));
+    }
+
+    fn sizeForDpi(app: *const App, dpi: u32) [2]i32 {
+        const s = @as(f32, @floatFromInt(dpi)) / w.USER_DEFAULT_SCREEN_DPI;
+        return .{
+            @intFromFloat(@round(render.Layout.width * s)),
+            @intFromFloat(@round(@as(f32, @floatFromInt(render.Layout.height(app.settings.show_details))) * s)),
+        };
+    }
+
+    fn scale(app: *const App) f32 {
+        return @as(f32, @floatFromInt(app.dpi)) / w.USER_DEFAULT_SCREEN_DPI;
+    }
+
+    fn stripPx(app: *const App) i32 {
+        return @max(2, @as(i32, @intFromFloat(@round(strip_dip * app.scale()))));
+    }
+
+    fn placeInitially(app: *App) void {
+        var buf: [16]snap.Monitor = undefined;
+        const mons = monitors(&buf);
+        const s = app.settings;
+        const have_pos = s.position_x != std.math.minInt(i32) and s.position_y != std.math.minInt(i32);
+
+        // Move to the saved spot first so the DPI is that monitor's.
+        const size0 = app.sizeForDpi(w.USER_DEFAULT_SCREEN_DPI);
+        var r: Rect = if (have_pos)
+            .{ .left = s.position_x, .top = s.position_y, .right = s.position_x + size0[0], .bottom = s.position_y + size0[1] }
+        else
+            snap.ensureVisible(.{ .left = 1 << 20, .top = 1 << 20, .right = (1 << 20) + size0[0], .bottom = (1 << 20) + size0[1] }, mons, 24);
+        app.setWindowRect(r);
+        app.dpi = app.windowDpi();
+        app.renderer.setScale(app.scale()) catch {};
+        const size = app.sizeForDpi(app.dpi);
+        r = r.moveTo(r.left, r.top);
+        r.right = r.left + size[0];
+        r.bottom = r.top + size[1];
+        r = snap.ensureVisible(r, mons, @intFromFloat(24 * app.scale()));
+
+        app.dock_edge = .none;
+        if (app.autoHideAllowed() and s.docked_edge != .none) {
+            if (snap.reattach(r, s.docked_edge, mons)) |re| {
+                r = re;
+                app.dock_edge = s.docked_edge;
+            }
+        }
+        app.shown = r;
+        app.setWindowRect(r);
+    }
+
+    fn autoHideAllowed(app: *const App) bool {
+        // A click-through window cannot be hovered, so it could never come
+        // back out.
+        return app.settings.edge_auto_hide and !app.settings.mouse_penetrate;
+    }
+
+    fn setWindowRect(app: *App, r: Rect) void {
+        app.current = r;
+        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, r.width(), r.height(), w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+    }
+
+    fn applyStyles(app: *App) void {
+        const hwnd = app.hwnd.?;
+        var ex: u32 = @truncate(@as(usize, @bitCast(w.GetWindowLongPtrW(hwnd, w.GWL_EXSTYLE))));
+        if (app.settings.mouse_penetrate) ex |= w.WS_EX_TRANSPARENT else ex &= ~w.WS_EX_TRANSPARENT;
+        _ = w.SetWindowLongPtrW(hwnd, w.GWL_EXSTYLE, @bitCast(@as(usize, ex)));
+        const topmost = app.settings.always_on_top or app.dock_edge != .none;
+        _ = w.SetWindowPos(hwnd, if (topmost) w.HWND_TOPMOST else w.HWND_NOTOPMOST, 0, 0, 0, 0, w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOACTIVATE | w.SWP_FRAMECHANGED);
+    }
+
+    fn refreshTheme(app: *App) void {
+        app.dark = switch (app.settings.theme) {
+            .system => platform.systemDark(),
+            .dark => true,
+            .light => false,
+        };
+        app.accent = platform.accentColor();
+    }
+
+    // --- Sampling and drawing ------------------------------------------------
+
+    fn sample(app: *App) void {
+        const ifaces = app.sampler.read(app.gpa) catch |e| blk: {
+            log.warn("reading interfaces failed: {t}", .{e});
+            break :blk &.{};
+        };
+        const now = app.clock.nowNs();
+        app.model.tick(app.gpa, &app.settings, .{
+            .now_ns = now,
+            .date = sys.localDate(),
+            .interfaces = ifaces,
+            .cpu_times = sys.cpuTimes(),
+            .memory = sys.memory(),
+        }) catch |e| log.warn("update failed: {t}", .{e});
+
+        if (app.model.history.dirty and now -% app.last_history_save_ns >= history_save_interval_ns) {
+            app.saveHistory();
+            app.last_history_save_ns = now;
+        }
+        app.redraw();
+        app.updateTrayTip();
+    }
+
+    fn unitOptions(app: *const App) units.Options {
+        const s = app.settings;
+        return .{
+            .unit = s.speed_unit,
+            .bits = !s.unit_byte,
+            .short = s.speed_short_mode,
+            .space = s.separate_value_unit_with_space,
+            .hide_unit = s.hide_unit,
+        };
+    }
+
+    fn redraw(app: *App) void {
+        const hwnd = app.hwnd orelse return;
+        const m = &app.model;
+        const opt = app.unitOptions();
+        var frame: render.Frame = .{
+            .up_text = units.formatRate(&app.up_buf, m.tx_rate, opt),
+            .down_text = units.formatRate(&app.down_buf, m.rx_rate, opt),
+            .swap = app.settings.swap_up_down,
+            .details = app.settings.show_details,
+            .palette = .get(app.dark, app.accent),
+            .cpu_label = i18n.utf8(app.lang, .label_cpu),
+            .mem_label = i18n.utf8(app.lang, .label_mem),
+        };
+        if (app.settings.show_details) {
+            frame.cpu_text = if (m.cpu_percent) |p| units.formatPercent(&app.cpu_buf, p, app.settings.hide_percent) else "-";
+            frame.cpu_frac = (m.cpu_percent orelse 0) / 100;
+            if (m.memory) |mem| {
+                frame.mem_frac = mem.percent() / 100;
+                frame.mem_text = switch (app.settings.memory_display) {
+                    .percent => units.formatPercent(&app.mem_buf, mem.percent(), app.settings.hide_percent),
+                    .used => units.formatSize(&app.mem_buf, mem.used(), .{ .short = true }),
+                    .available => units.formatSize(&app.mem_buf, mem.available, .{ .short = true }),
+                };
+            } else frame.mem_text = "-";
+        }
+        if (app.settings.show_graph) {
+            frame.graph = .{ .rx = &m.rx_graph, .tx = &m.tx_graph, .max = m.graphMax() };
+        }
+        // While sliding out of sight the full panel is drawn; the strip
+        // appears once the window has arrived.
+        if (app.hidden and app.anim == null) {
+            frame.collapsed = app.dock_edge;
+            frame.strip_px = app.stripPx();
+        }
+        app.renderer.draw(app.current.width(), app.current.height(), &frame) catch |e| {
+            log.warn("drawing failed: {t}", .{e});
+            return;
+        };
+        const alpha: u8 = @intCast(@as(u32, app.settings.transparency) * 255 / 100);
+        app.renderer.present(hwnd, .{ .x = app.current.left, .y = app.current.top }, alpha);
+    }
+
+    /// Recomputes the size after a DPI or content change, keeping the
+    /// window docked if it was.
+    fn relayout(app: *App) void {
+        const size = app.sizeForDpi(app.dpi);
+        var r = app.shown;
+        r.right = r.left + size[0];
+        r.bottom = r.top + size[1];
+        var buf: [16]snap.Monitor = undefined;
+        const mons = monitors(&buf);
+        if (app.dock_edge != .none) {
+            if (snap.reattach(r, app.dock_edge, mons)) |re| r = re else app.undock();
+        } else if (!app.settings.allow_out_of_border) {
+            r = snap.clampInto(r, mons[snap.monitorFor(r, mons)].work);
+        }
+        app.shown = r;
+        app.anim = null;
+        const target = if (app.hidden) snap.hiddenRect(r, app.dock_edge, app.stripPx()) else r;
+        app.setWindowRect(target);
+        app.redraw();
+    }
+
+    fn undock(app: *App) void {
+        app.dock_edge = .none;
+        app.settings.docked_edge = .none;
+        if (app.hidden) {
+            app.hidden = false;
+            app.setWindowRect(app.shown);
+        }
+        app.applyStyles();
+    }
+
+    // --- Docking and animation -----------------------------------------------
+
+    fn startAnim(app: *App, to: Rect) void {
+        app.anim = .{ .from = app.current, .to = to, .start_ns = app.clock.nowNs() };
+        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.animate), 15, null);
+    }
+
+    fn stepAnim(app: *App) void {
+        const a = app.anim orelse {
+            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.animate));
+            return;
+        };
+        const elapsed = app.clock.nowNs() -| a.start_ns;
+        const t = @as(f32, @floatFromInt(elapsed)) / @as(f32, @floatFromInt(anim_ms * std.time.ns_per_ms));
+        const r = snap.animate(a.from, a.to, t);
+        app.current = r;
+        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+        if (t >= 1) {
+            app.anim = null;
+            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.animate));
+            if (app.hidden) app.redraw(); // switch to the strip
+        }
+    }
+
+    fn scheduleHide(app: *App) void {
+        if (app.dock_edge == .none or app.hidden) return;
+        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay), hide_delay_ms, null);
+    }
+
+    fn collapse(app: *App) void {
+        if (app.dock_edge == .none or app.hidden or app.drag != null or app.in_menu) return;
+        if (app.cursorOverWindow()) return;
+        app.hidden = true;
+        app.startAnim(snap.hiddenRect(app.shown, app.dock_edge, app.stripPx()));
+    }
+
+    fn expand(app: *App) void {
+        if (!app.hidden) return;
+        app.hidden = false;
+        if (app.anim) |a| app.current = snap.animate(a.from, a.to, 1);
+        app.anim = null;
+        app.redraw(); // full panel before it slides in
+        app.startAnim(app.shown);
+        app.trackLeave();
+    }
+
+    fn cursorOverWindow(app: *App) bool {
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        return app.current.containsPoint(pt.x, pt.y);
+    }
+
+    fn trackLeave(app: *App) void {
+        if (app.tracking_leave) return;
+        var tme: w.TRACKMOUSEEVENT = .{ .dwFlags = w.TME_LEAVE, .hwndTrack = app.hwnd.? };
+        if (w.TrackMouseEvent(&tme) != 0) app.tracking_leave = true;
+    }
+
+    // --- Mouse ------------------------------------------------------------------
+
+    fn onMouseMove(app: *App) void {
+        app.trackLeave();
+        _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay));
+        if (app.hidden) return app.expand();
+        app.dragStep();
+    }
+
+    /// Moves the window to follow the cursor. Driven both by mouse
+    /// messages and by a timer, so the drag keeps going even when mouse
+    /// messages stop arriving (lost capture, fast movement).
+    fn dragStep(app: *App) void {
+        const d = &(app.drag orelse return);
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        if (!d.moved) {
+            const threshold = @max(3, @as(i32, @intFromFloat(3 * app.scale())));
+            if (@abs(pt.x - d.start_x) < threshold and @abs(pt.y - d.start_y) < threshold) return;
+            d.moved = true;
+        }
+        var r = app.current.moveTo(pt.x - d.grab_x, pt.y - d.grab_y);
+        var buf: [16]snap.Monitor = undefined;
+        const mons = monitors(&buf);
+        const keep_inside = !app.settings.allow_out_of_border;
+        if (app.settings.snap_to_edges) {
+            r = snap.snapMove(r, mons, @intFromFloat(snap_threshold_dip * app.scale()), keep_inside);
+        } else if (keep_inside) {
+            r = snap.clampInto(r, mons[snap.monitorFor(r, mons)].work);
+        }
+        if (r.eql(app.current)) return;
+        app.current = r;
+        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+    }
+
+    fn primaryButtonDown() bool {
+        const vk: i32 = if (w.GetSystemMetrics(w.SM_SWAPBUTTON) != 0) w.VK_RBUTTON else w.VK_LBUTTON;
+        return w.GetAsyncKeyState(vk) < 0;
+    }
+
+    fn onDragTimer(app: *App) void {
+        if (app.drag == null) {
+            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.drag));
+            return;
+        }
+        app.dragStep();
+        if (!primaryButtonDown()) app.onLButtonUp();
+    }
+
+    fn onLButtonDown(app: *App) void {
+        if (app.settings.lock_window_pos or app.hidden) return;
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        app.drag = .{
+            .grab_x = pt.x - app.current.left,
+            .grab_y = pt.y - app.current.top,
+            .start_x = pt.x,
+            .start_y = pt.y,
+        };
+        _ = w.SetCapture(app.hwnd.?);
+        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.drag), 10, null);
+    }
+
+    fn onLButtonUp(app: *App) void {
+        if (app.drag == null) return;
+        app.dragStep(); // land exactly where the button was released
+        const d = app.drag.?;
+        app.drag = null;
+        _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.drag));
+        if (w.GetCapture() == app.hwnd) _ = w.ReleaseCapture();
+        if (!d.moved) return;
+        app.shown = app.current;
+        var buf: [16]snap.Monitor = undefined;
+        app.dock_edge = if (app.autoHideAllowed()) snap.hideEdge(app.shown, monitors(&buf)) else .none;
+        app.settings.docked_edge = app.dock_edge;
+        app.applyStyles();
+        app.saveSettings();
+    }
+
+    fn onDoubleClick(app: *App) void {
+        switch (app.settings.double_click_action) {
+            .connection_info => app.showConnectionInfo(),
+            .history => app.showHistory(),
+            .toggle_details => app.toggle(&app.settings.show_details),
+            .task_manager => _ = w.ShellExecuteW(null, L("open"), L("taskmgr.exe"), null, null, w.SW_SHOWNORMAL),
+            .run_program => {
+                var buf: [300]u16 = undefined;
+                const path = utf16z(&buf, app.settings.double_click_exe.slice());
+                if (path.len > 0) _ = w.ShellExecuteW(null, L("open"), path, null, null, w.SW_SHOWNORMAL);
+            },
+            .options, .change_skin => app.showMenu(),
+            .none => {},
+        }
+    }
+
+    // --- Menu -------------------------------------------------------------------
+
+    fn showMenu(app: *App) void {
+        const hwnd = app.hwnd.?;
+        const menu = w.CreatePopupMenu() orelse return;
+        defer _ = w.DestroyMenu(menu);
+        const t = struct {
+            fn s(a: *App, id: i18n.Id) w.LPCWSTR {
+                return i18n.get(a.lang, id);
+            }
+        }.s;
+        const st = &app.settings;
+
+        // Connections: physical and virtual adapters, ignoring the filter
+        // layers and loopback that the old version listed.
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| app.gpa.free(n);
+            names.deinit(app.gpa);
+        }
+        const conn = w.CreatePopupMenu() orelse return;
+        _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(st.auto_select or app.model.selection_missing), @intFromEnum(Cmd.conn_auto), t(app, .menu_auto_select));
+        _ = w.AppendMenuW(conn, w.MF_SEPARATOR, 0, null);
+        for (app.sampler.ifaces.items) |i| {
+            if (i.sample.kind == .filter or i.sample.kind == .loopback) continue;
+            if (names.items.len >= 64) break;
+            const desc = app.gpa.dupe(u8, i.description) catch break;
+            names.append(app.gpa, desc) catch {
+                app.gpa.free(desc);
+                break;
+            };
+            var label_buf: [600]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "{s}  ({s}){s}", .{
+                i.alias,
+                i.description,
+                if (i.sample.up) "" else " ×",
+            }) catch i.description;
+            var wbuf: [600]u16 = undefined;
+            const selected = !st.auto_select and !app.model.selection_missing and std.meta.eql(app.model.selection, core.traffic.Selection{ .one = i.sample.id });
+            _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(selected), Cmd.conn_base + names.items.len - 1, utf16z(&wbuf, label));
+        }
+        _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(conn), t(app, .menu_connection));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.conn_info), t(app, .menu_connection_info));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.history), t(app, .menu_history));
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_details), @intFromEnum(Cmd.show_details), t(app, .menu_show_details));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_graph), @intFromEnum(Cmd.show_graph), t(app, .menu_show_graph));
+
+        const unit_menu = w.CreatePopupMenu() orelse return;
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .auto), @intFromEnum(Cmd.unit_auto), t(app, .menu_unit_auto));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .kilo), @intFromEnum(Cmd.unit_kilo), t(app, .menu_unit_kilo));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .mega), @intFromEnum(Cmd.unit_mega), t(app, .menu_unit_mega));
+        _ = w.AppendMenuW(unit_menu, w.MF_SEPARATOR, 0, null);
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(!st.unit_byte), @intFromEnum(Cmd.unit_bits), t(app, .menu_unit_bits));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(st.speed_short_mode), @intFromEnum(Cmd.unit_short), t(app, .menu_unit_short));
+        _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(unit_menu), t(app, .menu_units));
+
+        const theme_menu = w.CreatePopupMenu() orelse return;
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .system), @intFromEnum(Cmd.theme_system), t(app, .menu_theme_system));
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .dark), @intFromEnum(Cmd.theme_dark), t(app, .menu_theme_dark));
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .light), @intFromEnum(Cmd.theme_light), t(app, .menu_theme_light));
+        _ = w.AppendMenuW(theme_menu, w.MF_SEPARATOR, 0, null);
+        for (Cmd.opacity_steps, 0..) |pct, n| {
+            var lb: [16]u16 = undefined;
+            var ub: [16]u8 = undefined;
+            const label = std.fmt.bufPrint(&ub, "{d}%", .{pct}) catch unreachable;
+            _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.transparency == pct), Cmd.opacity_base + n, utf16z(&lb, label));
+        }
+        _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(theme_menu), t(app, .menu_theme));
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @intFromEnum(Cmd.always_on_top), t(app, .menu_always_on_top));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.snap_to_edges), @intFromEnum(Cmd.snap_edges), t(app, .menu_snap_to_edges));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.edge_auto_hide) | (if (st.mouse_penetrate) w.MF_GRAYED else 0), @intFromEnum(Cmd.edge_hide), t(app, .menu_edge_auto_hide));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.lock_window_pos), @intFromEnum(Cmd.lock_position), t(app, .menu_lock_position));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.mouse_penetrate), @intFromEnum(Cmd.click_through), t(app, .menu_click_through));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.hide_when_fullscreen), @intFromEnum(Cmd.hide_fullscreen), t(app, .menu_hide_when_fullscreen));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(platform.autostartEnabled()), @intFromEnum(Cmd.autostart), t(app, .menu_autostart));
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.toggle_window), t(app, if (st.hide_main_window) .menu_show_window else .menu_hide_window));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.open_dir), t(app, .menu_open_config_dir));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.exit), t(app, .menu_exit));
+
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        app.in_menu = true;
+        defer app.in_menu = false;
+        const owner = app.menu_owner orelse hwnd;
+        _ = w.SetForegroundWindow(owner);
+        const cmd = w.TrackPopupMenu(menu, w.TPM_RIGHTBUTTON | w.TPM_RETURNCMD | w.TPM_NONOTIFY, pt.x, pt.y, 0, owner, null);
+        _ = w.PostMessageW(owner, 0, 0, 0); // WM_NULL, see KB135788
+        if (cmd > 0) app.runCommand(@intCast(cmd), names.items);
+        if (!app.cursorOverWindow()) app.scheduleHide();
+    }
+
+    fn check(on: bool) u32 {
+        return if (on) w.MF_CHECKED else 0;
+    }
+
+    fn toggle(app: *App, field: *bool) void {
+        field.* = !field.*;
+        app.settingsChanged();
+    }
+
+    fn runCommand(app: *App, id: u16, conn_names: []const []u8) void {
+        const st = &app.settings;
+        if (id >= Cmd.conn_base and id - Cmd.conn_base < conn_names.len) {
+            st.auto_select = false;
+            st.connection_name.set(conn_names[id - Cmd.conn_base]);
+            return app.settingsChanged();
+        }
+        if (id >= Cmd.opacity_base and id - Cmd.opacity_base < Cmd.opacity_steps.len) {
+            st.transparency = Cmd.opacity_steps[id - Cmd.opacity_base];
+            return app.settingsChanged();
+        }
+        switch (@as(Cmd, @enumFromInt(id))) {
+            .conn_auto => {
+                st.auto_select = true;
+                app.settingsChanged();
+            },
+            .show_details => {
+                st.show_details = !st.show_details;
+                app.saveSettings();
+                app.relayout();
+            },
+            .show_graph => app.toggle(&st.show_graph),
+            .always_on_top => {
+                st.always_on_top = !st.always_on_top;
+                app.applyStyles();
+                app.saveSettings();
+            },
+            .click_through => {
+                st.mouse_penetrate = !st.mouse_penetrate;
+                if (st.mouse_penetrate) {
+                    app.undock();
+                    _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .click_through_hint), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+                }
+                app.addTray();
+                app.applyStyles();
+                app.saveSettings();
+            },
+            .lock_position => app.toggle(&st.lock_window_pos),
+            .snap_edges => app.toggle(&st.snap_to_edges),
+            .edge_hide => {
+                st.edge_auto_hide = !st.edge_auto_hide;
+                if (!app.autoHideAllowed()) {
+                    app.undock();
+                } else {
+                    var buf: [16]snap.Monitor = undefined;
+                    app.dock_edge = snap.hideEdge(app.shown, monitors(&buf));
+                    st.docked_edge = app.dock_edge;
+                    app.applyStyles();
+                    app.scheduleHide();
+                }
+                app.saveSettings();
+            },
+            .unit_auto, .unit_kilo, .unit_mega => |c| {
+                st.speed_unit = switch (c) {
+                    .unit_kilo => .kilo,
+                    .unit_mega => .mega,
+                    else => .auto,
+                };
+                app.settingsChanged();
+            },
+            .unit_bits => {
+                st.unit_byte = !st.unit_byte;
+                app.settingsChanged();
+            },
+            .unit_short => app.toggle(&st.speed_short_mode),
+            .theme_system, .theme_dark, .theme_light => |c| {
+                st.theme = switch (c) {
+                    .theme_dark => .dark,
+                    .theme_light => .light,
+                    else => .system,
+                };
+                app.refreshTheme();
+                app.settingsChanged();
+            },
+            .hide_fullscreen => app.toggle(&st.hide_when_fullscreen),
+            .autostart => _ = platform.setAutostart(!platform.autostartEnabled()),
+            .history => app.showHistory(),
+            .conn_info => app.showConnectionInfo(),
+            .toggle_window => {
+                st.hide_main_window = !st.hide_main_window;
+                app.addTray();
+                app.updateVisibility();
+                app.saveSettings();
+            },
+            .open_dir => {
+                var buf: [1024]u16 = undefined;
+                _ = w.ShellExecuteW(null, L("open"), utf16z(&buf, app.dir_path), null, null, w.SW_SHOWNORMAL);
+            },
+            .exit => _ = w.DestroyWindow(app.hwnd.?),
+            _ => {},
+        }
+    }
+
+    fn settingsChanged(app: *App) void {
+        app.saveSettings();
+        app.redraw();
+        app.updateTrayTip();
+    }
+
+    fn updateVisibility(app: *App) void {
+        const visible = !app.settings.hide_main_window and !app.fullscreen_hidden;
+        _ = w.ShowWindow(app.hwnd.?, if (visible) w.SW_SHOWNOACTIVATE else w.SW_HIDE);
+        if (visible) app.applyStyles();
+    }
+
+    // --- Tray -------------------------------------------------------------------
+
+    fn trayWanted(app: *const App) bool {
+        // Without the window or with a click-through window, the tray icon
+        // is the only way back to the menu.
+        return app.settings.show_notify_icon or app.settings.hide_main_window or app.settings.mouse_penetrate;
+    }
+
+    fn addTray(app: *App) void {
+        if (!app.trayWanted()) return app.removeTray();
+        if (app.tray_added) return;
+        app.tray = .{
+            .hWnd = app.hwnd,
+            .uID = 1,
+            .uFlags = w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP,
+            .uCallbackMessage = WM_TRAY,
+            .hIcon = app.icon_small,
+        };
+        app.fillTrayTip();
+        app.tray_added = w.Shell_NotifyIconW(w.NIM_ADD, &app.tray) != 0;
+    }
+
+    fn removeTray(app: *App) void {
+        if (!app.tray_added) return;
+        _ = w.Shell_NotifyIconW(w.NIM_DELETE, &app.tray);
+        app.tray_added = false;
+    }
+
+    fn fillTrayTip(app: *App) void {
+        const m = &app.model;
+        const opt = app.unitOptions();
+        var a: [32]u8 = undefined;
+        var b: [32]u8 = undefined;
+        var c: [32]u8 = undefined;
+        var d: [32]u8 = undefined;
+        const today = m.todayTotals();
+        var text: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&text, "↑ {s}   ↓ {s}\n{s}: ↑ {s}  ↓ {s}", .{
+            units.formatRate(&a, m.tx_rate, opt),
+            units.formatRate(&b, m.rx_rate, opt),
+            i18n.utf8(app.lang, .label_today),
+            units.formatSize(&c, today.up_bytes, .{}),
+            units.formatSize(&d, today.down_bytes, .{}),
+        }) catch return;
+        const n = std.unicode.wtf8ToWtf16Le(app.tray.szTip[0 .. app.tray.szTip.len - 1], s[0..@min(s.len, app.tray.szTip.len - 1)]) catch 0;
+        app.tray.szTip[n] = 0;
+    }
+
+    fn updateTrayTip(app: *App) void {
+        if (!app.tray_added or !app.settings.show_tool_tip) return;
+        app.fillTrayTip();
+        app.tray.uFlags = w.NIF_TIP;
+        _ = w.Shell_NotifyIconW(w.NIM_MODIFY, &app.tray);
+    }
+
+    fn onTray(app: *App, lp: w.LPARAM) void {
+        switch (w.loword(lp)) {
+            w.WM_RBUTTONUP => app.showMenu(),
+            w.WM_LBUTTONDBLCLK => {
+                app.settings.hide_main_window = !app.settings.hide_main_window;
+                app.updateVisibility();
+                app.saveSettings();
+            },
+            else => {},
+        }
+    }
+
+    // --- Information boxes -------------------------------------------------------
+
+    fn messageBox(app: *App, title: i18n.Id, text: []const u8) void {
+        const buf = std.unicode.wtf8ToWtf16LeAllocZ(app.gpa, text) catch return;
+        defer app.gpa.free(buf);
+        _ = w.MessageBoxW(null, buf, i18n.get(app.lang, title), w.MB_OK | w.MB_ICONINFORMATION);
+    }
+
+    fn showHistory(app: *App) void {
+        var out: std.Io.Writer.Allocating = .init(app.gpa);
+        defer out.deinit();
+        app.writeHistory(&out.writer) catch return;
+        app.messageBox(.history_title, out.written());
+    }
+
+    fn writeHistory(app: *App, wr: *std.Io.Writer) !void {
+        const m = &app.model;
+        const today = m.today orelse sys.localDate();
+        var a: [32]u8 = undefined;
+        var b: [32]u8 = undefined;
+        const t = m.todayTotals();
+        const mo = m.monthTotals();
+        try wr.print("{s}:  ↑ {s}   ↓ {s}\n", .{ i18n.utf8(app.lang, .label_today), units.formatSize(&a, t.up_bytes, .{}), units.formatSize(&b, t.down_bytes, .{}) });
+        try wr.print("{s}:  ↑ {s}   ↓ {s}\n\n", .{ i18n.utf8(app.lang, .label_month), units.formatSize(&a, mo.up_bytes, .{}), units.formatSize(&b, mo.down_bytes, .{}) });
+        try wr.print("{s}\n", .{i18n.utf8(app.lang, .history_last_days)});
+        var day: i32 = 0;
+        while (day < 7) : (day += 1) {
+            const d = today.addDays(-day);
+            const rec = m.history.get(d) orelse core.history.Record{ .date = d };
+            try wr.print("{d:0>4}/{d:0>2}/{d:0>2}    ↑ {s}    ↓ {s}\n", .{
+                d.year,                                       d.month, d.day,
+                units.formatSize(&a, rec.up_kib * 1024, .{}), units.formatSize(&b, rec.down_kib * 1024, .{}),
+            });
+        }
+    }
+
+    fn showConnectionInfo(app: *App) void {
+        var out: std.Io.Writer.Allocating = .init(app.gpa);
+        defer out.deinit();
+        app.writeConnectionInfo(&out.writer) catch return;
+        app.messageBox(.info_title, out.written());
+    }
+
+    fn writeConnectionInfo(app: *App, wr: *std.Io.Writer) !void {
+        var buf: [32]u8 = undefined;
+        const sel = app.model.selection;
+        if (sel == .auto) try wr.print("{s}\n\n", .{i18n.utf8(app.lang, .info_auto)});
+        var any = false;
+        for (app.sampler.ifaces.items) |i| {
+            if (!sel.includes(i.sample)) continue;
+            if (sel == .auto and !i.sample.up) continue;
+            any = true;
+            try wr.print("{s}: {s}\n{s}: {s}\n{s}: {s}\n\n", .{
+                i18n.utf8(app.lang, .info_name),  i.alias,
+                i18n.utf8(app.lang, .info_desc),  i.description,
+                i18n.utf8(app.lang, .info_speed), units.formatRate(&buf, i.link_speed_bps / 8, .{ .bits = true }),
+            });
+        }
+        if (!any) try wr.writeAll(i18n.utf8(app.lang, .no_connection));
+    }
+
+    // --- Persistence -------------------------------------------------------------
+
+    fn saveSettings(app: *App) void {
+        app.settings.position_x = app.shown.left;
+        app.settings.position_y = app.shown.top;
+        app.settings.save(&app.ini) catch return;
+        core.store.saveIni(app.io, app.dir, app.gpa, &app.ini) catch |e| log.warn("saving config failed: {t}", .{e});
+    }
+
+    fn saveHistory(app: *App) void {
+        core.store.saveHistory(app.io, app.dir, app.gpa, &app.model.history) catch |e| log.warn("saving history failed: {t}", .{e});
+    }
+
+    fn housekeeping(app: *App) void {
+        if (app.settings.hide_when_fullscreen) {
+            const fs = platform.fullscreenAppRunning();
+            if (fs != app.fullscreen_hidden) {
+                app.fullscreen_hidden = fs;
+                app.updateVisibility();
+            }
+        } else if (app.fullscreen_hidden) {
+            app.fullscreen_hidden = false;
+            app.updateVisibility();
+        }
+        // Other topmost windows (the taskbar, some games' launchers) can end
+        // up above ours; reassert from time to time.
+        if (!app.fullscreen_hidden and !app.settings.hide_main_window and (app.settings.always_on_top or app.dock_edge != .none))
+            _ = w.SetWindowPos(app.hwnd.?, w.HWND_TOPMOST, 0, 0, 0, 0, w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOACTIVATE);
+    }
+
+    fn onDisplayChange(app: *App) void {
+        var buf: [16]snap.Monitor = undefined;
+        const mons = monitors(&buf);
+        app.shown = snap.ensureVisible(app.shown, mons, @intFromFloat(24 * app.scale()));
+        app.dpi = app.windowDpi();
+        app.renderer.setScale(app.scale()) catch {};
+        app.relayout();
+    }
+
+    fn onDpiChanged(app: *App, wp: w.WPARAM, lp: w.LPARAM) void {
+        app.dpi = w.hiword(wp);
+        app.renderer.setScale(app.scale()) catch {};
+        const suggested: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
+        if (app.drag == null and !app.hidden and app.anim == null) {
+            app.shown = app.shown.moveTo(suggested.left, suggested.top);
+        }
+        if (app.drag != null) {
+            // Mid-drag: keep following the cursor with the new size.
+            const size = app.sizeForDpi(app.dpi);
+            app.current.right = app.current.left + size[0];
+            app.current.bottom = app.current.top + size[1];
+            app.drag.?.grab_x = @min(app.drag.?.grab_x, size[0] - 1);
+            app.drag.?.grab_y = @min(app.drag.?.grab_y, size[1] - 1);
+            app.setWindowRect(app.current);
+            app.shown = app.current;
+            app.redraw();
+            return;
+        }
+        app.relayout();
+    }
+
+    fn onDestroy(app: *App) void {
+        if (app.menu_owner) |o| _ = w.DestroyWindow(o);
+        app.menu_owner = null;
+        inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @intFromEnum(@field(Timer, name)));
+        app.removeTray();
+        app.saveSettings();
+        app.saveHistory();
+        w.PostQuitMessage(0);
+    }
+
+    fn handle(app: *App, msg: u32, wp: w.WPARAM, lp: w.LPARAM) ?w.LRESULT {
+        switch (msg) {
+            w.WM_TIMER => switch (@as(Timer, @enumFromInt(wp))) {
+                .sample => app.sample(),
+                .animate => app.stepAnim(),
+                .hide_delay => {
+                    _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay));
+                    app.collapse();
+                },
+                .housekeeping => app.housekeeping(),
+                .drag => app.onDragTimer(),
+                _ => return null,
+            },
+            w.WM_MOUSEMOVE => app.onMouseMove(),
+            w.WM_MOUSELEAVE => {
+                app.tracking_leave = false;
+                if (app.drag == null) app.scheduleHide();
+            },
+            w.WM_LBUTTONDOWN => app.onLButtonDown(),
+            w.WM_LBUTTONUP => app.onLButtonUp(),
+            // Losing capture does not end a drag; the drag timer notices
+            // when the button is released.
+            w.WM_CAPTURECHANGED => {},
+            w.WM_LBUTTONDBLCLK => app.onDoubleClick(),
+            w.WM_RBUTTONUP => app.showMenu(),
+            WM_TRAY => app.onTray(lp),
+            WM_SHOW_EXISTING => {
+                app.settings.hide_main_window = false;
+                app.updateVisibility();
+                app.expand();
+            },
+            w.WM_DPICHANGED => app.onDpiChanged(wp, lp),
+            w.WM_DISPLAYCHANGE => app.onDisplayChange(),
+            w.WM_SETTINGCHANGE => {
+                // Theme switches and taskbar moves (work area changes).
+                app.refreshTheme();
+                app.onDisplayChange();
+            },
+            w.WM_POWERBROADCAST => {
+                if (wp == w.PBT_APMRESUMEAUTOMATIC or wp == w.PBT_APMRESUMESUSPEND) app.model.meter.reset();
+                return 1;
+            },
+            w.WM_QUERYENDSESSION => {
+                app.saveHistory();
+                app.saveSettings();
+                return 1;
+            },
+            w.WM_ENDSESSION => if (wp != 0) {
+                app.saveHistory();
+                app.saveSettings();
+            },
+            w.WM_CLOSE => _ = w.DestroyWindow(app.hwnd.?),
+            w.WM_DESTROY => app.onDestroy(),
+            else => {
+                if (msg == app.msg_taskbar_created and msg != 0) {
+                    // Explorer restarted: the icon has to be added again.
+                    app.tray_added = false;
+                    app.addTray();
+                    return 0;
+                }
+                return null;
+            },
+        }
+        return 0;
+    }
+};
+
+fn ownerProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    return w.DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    if (msg == 0x0081) { // WM_NCCREATE: lpCreateParams is the first field of CREATESTRUCTW
+        const cs: *const ?*App = @ptrFromInt(@as(usize, @bitCast(lp)));
+        if (cs.*) |app| {
+            app.hwnd = hwnd;
+            _ = w.SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(app)));
+        }
+        return w.DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    const ptr: usize = @bitCast(w.GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (ptr != 0) {
+        const app: *App = @ptrFromInt(ptr);
+        if (app.handle(msg, wp, lp)) |r| return r;
+    }
+    return w.DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// --- Helpers ----------------------------------------------------------------------
+
+fn utf16z(buf: []u16, utf8: []const u8) [:0]const u16 {
+    if (buf.len == 0) unreachable;
+    const src = utf8[0..@min(utf8.len, buf.len - 1)];
+    const n = std.unicode.wtf8ToWtf16Le(buf[0 .. buf.len - 1], src) catch 0;
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+const MonitorList = struct { buf: []snap.Monitor, len: usize = 0 };
+
+fn monitorProc(mon: w.HMONITOR, _: ?w.HDC, _: *w.RECT, data: w.LPARAM) callconv(.winapi) w.BOOL {
+    const list: *MonitorList = @ptrFromInt(@as(usize, @bitCast(data)));
+    if (list.len >= list.buf.len) return w.FALSE;
+    var mi: w.MONITORINFO = .{};
+    if (w.GetMonitorInfoW(mon, &mi) == 0) return w.TRUE;
+    const m: snap.Monitor = .{ .full = toRect(mi.rcMonitor), .work = toRect(mi.rcWork) };
+    // Keep the primary monitor first.
+    if (mi.dwFlags & 1 != 0 and list.len > 0) {
+        list.buf[list.len] = list.buf[0];
+        list.buf[0] = m;
+    } else {
+        list.buf[list.len] = m;
+    }
+    list.len += 1;
+    return w.TRUE;
+}
+
+/// All monitors, primary first. Never empty.
+fn monitors(buf: *[16]snap.Monitor) []const snap.Monitor {
+    var list: MonitorList = .{ .buf = buf };
+    _ = w.EnumDisplayMonitors(null, null, monitorProc, @bitCast(@intFromPtr(&list)));
+    if (list.len == 0) {
+        buf[0] = .{ .full = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 }, .work = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1040 } };
+        list.len = 1;
+    }
+    return buf[0..list.len];
+}
+
+fn toRect(r: w.RECT) Rect {
+    return .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom };
+}
