@@ -23,6 +23,7 @@ const core_test_files = [_][]const u8{
     "src/core/taskbar_layout.zig",
     "src/core/sensor.zig",
     "src/core/update.zig",
+    "src/core/motion.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and

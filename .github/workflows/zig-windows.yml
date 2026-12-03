@@ -307,6 +307,23 @@ jobs:
           }
           exit [int]$failed
 
+      # The new look drawn by Windows' own GDI+ into PNG files (in the
+      # artifact), and the CPU the docked capsule used in the self-test.
+      - name: Render preview and capsule CPU
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          New-Item -ItemType Directory -Force preview | Out-Null
+          $dir = (Resolve-Path preview).Path
+          $p = Start-Process 'out-release\bin\TrafficMonitor.exe' -ArgumentList '--render-preview', "`"$dir`"" -Wait -PassThru -RedirectStandardError preview.log
+          $n = @(Get-ChildItem preview -Filter *.png).Count
+          if ($p.ExitCode -eq 0 -and $n -eq 4) { Write-Output "::notice title=preview::$n images" }
+          else { Write-Output "::error title=preview::exit $($p.ExitCode), $n images: $((Get-Content preview.log) -join ' / ')"; $failed = $true }
+          foreach ($l in Select-String -Path smoke-*.log -Pattern 'cpu while (.*)') {
+            Write-Output "::notice title=capsule CPU $($l.Filename)::$($l.Matches[0].Groups[1].Value)"
+          }
+          exit [int]$failed
+
       # Faults in our own code are written to crash.log with a minidump.
       - name: Crash report
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -343,6 +360,8 @@ jobs:
             probe-*.log
             pawnio-test.log
             update-*.log
+            preview.log
+            preview/*.png
             ${{ runner.temp }}/smoke-*/crash.log
             ${{ runner.temp }}/smoke-*/TrafficMonitor.dmp
           if-no-files-found: warn

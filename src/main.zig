@@ -49,6 +49,9 @@ pub fn main(init: std.process.Init) !u8 {
     // release and print what the update check makes of it (CI).
     var update_spec: ?[]u8 = null;
     defer if (update_spec) |d| init.gpa.free(d);
+    // `--render-preview <dir>`: draw the window into PNG files.
+    var preview_dir: ?[]u8 = null;
+    defer if (preview_dir) |d| init.gpa.free(d);
     {
         var it = try init.minimal.args.iterateAllocator(init.gpa);
         defer it.deinit();
@@ -74,6 +77,9 @@ pub fn main(init: std.process.Init) !u8 {
                 task_dir = try init.gpa.dupe(u8, d);
             } else if (std.mem.eql(u8, arg, "--remove-sensor-task")) {
                 remove_task = true;
+            } else if (std.mem.eql(u8, arg, "--render-preview")) {
+                const d = it.next() orelse return 64;
+                preview_dir = try init.gpa.dupe(u8, d);
             } else if (std.mem.eql(u8, arg, "--update-test")) {
                 const d = it.next() orelse return 64;
                 update_spec = try init.gpa.dupe(u8, d);
@@ -82,6 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (probe_sid) |sid| return sensor_helper.probe(sid);
+    if (preview_dir) |d| return @import("win/preview.zig").run(d);
     if (update_spec) |spec| return update_check.selfTest(init.gpa, spec, build_options.version);
     if (task_dir != null or remove_task) {
         const r = if (task_dir) |d| sensor_client.registerTask(init.gpa, d) else sensor_client.unregisterTask(init.gpa);

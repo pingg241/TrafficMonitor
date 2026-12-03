@@ -18,6 +18,7 @@ const update_check = @import("update_check.zig");
 const build_options = @import("build_options");
 const units = core.units;
 const snap = core.snap;
+const motion = core.motion;
 const i18n = core.i18n;
 const Settings = core.settings.Settings;
 const Edge = core.settings.Edge;
@@ -27,7 +28,7 @@ const log = std.log.scoped(.app);
 
 pub const class_name = L("TrafficMonitorZigWnd");
 
-const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, smoke = 6, update = 7, _ };
+const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, smoke = 6, update = 7, hover = 8, _ };
 
 const WM_TRAY = w.WM_APP + 1;
 /// Sent by a second instance to bring this one forward.
@@ -36,10 +37,34 @@ pub const WM_SHOW_EXISTING = w.WM_APP + 2;
 pub const WM_UPDATE_DONE = w.WM_APP + 3;
 const GWLP_USERDATA: i32 = -21;
 
-const snap_threshold_dip = 12;
-const strip_dip = 4;
-const anim_ms = 180;
+/// Released within this of a screen edge, the window springs onto it;
+/// pushed past one while dragging, it stretches at most this far.
+const snap_zone_dip = 24;
+const rubber_factor = 0.35;
+/// Before a docked window collapses after the cursor left it, and after
+/// it was dropped onto the edge.
 const hide_delay_ms = 600;
+const drop_hide_ms = 280;
+/// The cursor rests on the capsule this long before the panel comes out.
+const hover_ms = 150;
+
+/// Animation timings (ms) and how far each spring passes its end.
+pub const Motion = struct {
+    pub const snap_ms = 320;
+    pub const snap_overshoot = 0.06;
+    pub const collapse_ms = 260;
+    pub const collapse_overshoot = 0.03;
+    pub const pop_ms = 120;
+    pub const pop_scale = 1.15;
+    pub const expand_ms = 220;
+    pub const expand_overshoot = 0.04;
+    pub const flash_ms = 360;
+    /// Frame interval: about 60 fps while moving, 20 fps for the glow.
+    pub const frame_ms = 15;
+    pub const flash_frame_ms = 50;
+};
+/// Traffic (bytes/s, both ways) above which the capsule's mark lights up.
+const busy_rate = 8 * 1024;
 const history_save_interval_ns = 60 * std.time.ns_per_s;
 
 const Cmd = enum(u16) {
@@ -96,7 +121,44 @@ const Cmd = enum(u16) {
     const conn_base = 1000;
 };
 
-const Anim = struct { from: Rect, to: Rect, start_ns: u64 };
+/// What the window shows: where its body is (logical pixels, without the
+/// shadow margin) and how much of the panel and of the capsule mark is
+/// visible.
+pub const Look = struct {
+    rect: motion.FRect,
+    content: f32,
+    handle: f32,
+    pulse: f32 = 0,
+};
+
+/// One animation, a pure function of the time since it started.
+pub const Tween = struct {
+    kind: Kind,
+    from: Look,
+    to: Look,
+    start_ns: u64,
+    ms: u32,
+    overshoot: f32 = 0,
+    /// When the panel's content and the capsule mark fade, as fractions
+    /// of the time.
+    content_win: [2]f32 = .{ 0, 1 },
+    handle_win: [2]f32 = .{ 0, 1 },
+    /// A spring towards a screen edge bounces off it (keeps inside).
+    bounce: ?motion.FRect = null,
+
+    const Kind = enum { move, collapse, pop, expand, flash };
+
+    pub fn at(tw: Tween, t: f32) Look {
+        var r = motion.FRect.lerp(tw.from.rect, tw.to.rect, motion.spring(t, tw.overshoot));
+        if (tw.bounce) |area| r = motion.reflectInto(r, area);
+        return .{
+            .rect = r,
+            .content = motion.mix(tw.from.content, tw.to.content, motion.window(t, tw.content_win[0], tw.content_win[1])),
+            .handle = motion.mix(tw.from.handle, tw.to.handle, motion.window(t, tw.handle_win[0], tw.handle_win[1])),
+            .pulse = if (tw.kind == .flash) @sin(std.math.pi * std.math.clamp(t, 0, 1)) else 0,
+        };
+    }
+};
 const Drag = struct { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32, moved: bool = false };
 
 pub const Options = struct {
@@ -129,7 +191,18 @@ pub const App = struct {
     current: Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
     dock_edge: Edge = .none,
     hidden: bool = false,
-    anim: ?Anim = null,
+    anim: ?Tween = null,
+    /// The capsule's mark: what the network was doing at the last sample.
+    handle_level: render.Handle.Level = .idle,
+    hover_pending: bool = false,
+    /// The next hide was caused by dropping the window on the edge, so it
+    /// happens even with the cursor still over it.
+    drop_collapse: bool = false,
+    /// The capsule ignores the cursor until it has left once (it was right
+    /// there when the window collapsed after a drop).
+    need_leave: bool = false,
+    /// Overrides the system's "animate controls" setting (self-test).
+    animations_override: ?bool = null,
     drag: ?Drag = null,
     tracking_leave: bool = false,
     in_menu: bool = false,
@@ -326,8 +399,25 @@ pub const App = struct {
         return @as(f32, @floatFromInt(app.dpi)) / w.USER_DEFAULT_SCREEN_DPI;
     }
 
-    pub fn stripPx(app: *const App) i32 {
-        return @max(2, @as(i32, @intFromFloat(@round(strip_dip * app.scale()))));
+    fn dip(app: *const App, v: f32) i32 {
+        return @intFromFloat(@round(v * app.scale()));
+    }
+
+    /// Room around the panel for its shadow; the window is this much
+    /// bigger than the panel on every side.
+    pub fn marginPx(app: *const App) i32 {
+        return app.dip(render.Layout.shadow);
+    }
+
+    pub fn windowRectFor(app: *const App, r: Rect) Rect {
+        const m = app.marginPx();
+        return .{ .left = r.left - m, .top = r.top - m, .right = r.right + m, .bottom = r.bottom + m };
+    }
+
+    /// The docked capsule, half of it past the edge.
+    pub fn handleRect(app: *const App) Rect {
+        const L_ = render.Layout;
+        return snap.handleRect(app.shown, app.dock_edge, app.dip(L_.handle_long), app.dip(L_.handle_thick), app.dip(L_.handle_visible));
     }
 
     fn placeInitially(app: *App) void {
@@ -368,9 +458,18 @@ pub const App = struct {
         return app.settings.edge_auto_hide and !app.settings.mouse_penetrate;
     }
 
+    /// Puts the panel (or capsule) at `r`; the window around it is bigger
+    /// by the shadow margin.
     pub fn setWindowRect(app: *App, r: Rect) void {
         app.current = r;
-        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, r.width(), r.height(), w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+        const o = app.windowRectFor(r);
+        _ = w.SetWindowPos(app.hwnd.?, null, o.left, o.top, o.width(), o.height(), w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+    }
+
+    fn moveWindowTo(app: *App, r: Rect) void {
+        app.current = r;
+        const m = app.marginPx();
+        _ = w.SetWindowPos(app.hwnd.?, null, r.left - m, r.top - m, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
     }
 
     pub fn applyStyles(app: *App) void {
@@ -677,7 +776,8 @@ pub const App = struct {
         app.updateTemps(now);
         app.updatePluginValues();
         if (app.plugins) |p| p.sample();
-        app.redraw();
+        // The capsule is only redrawn when its mark changes.
+        if (app.hidden) app.updateHandle() else app.redraw();
         if (app.taskbar) |tb| {
             if (!tb.tick()) app.recreateTaskbar();
         }
@@ -748,18 +848,31 @@ pub const App = struct {
         if (app.settings.show_graph) {
             frame.graph = .{ .rx = &m.rx_graph, .tx = &m.tx_graph, .max = m.graphMax() };
         }
-        // While sliding out of sight the full panel is drawn; the strip
-        // appears once the window has arrived.
-        if (app.hidden and app.anim == null) {
-            frame.collapsed = app.dock_edge;
-            frame.strip_px = app.stripPx();
+        // The body, and the window around it with room for the shadow.
+        // Size, position and pixels change in one UpdateLayeredWindow call,
+        // so a morph between panel and capsule never flickers.
+        const lk = app.look();
+        const mg: f32 = @floatFromInt(app.marginPx());
+        const wx = @floor(lk.rect.x - mg);
+        const wy = @floor(lk.rect.y - mg);
+        const ww: i32 = @intFromFloat(@ceil(lk.rect.right() + mg) - wx);
+        const wh: i32 = @intFromFloat(@ceil(lk.rect.bottom() + mg) - wy);
+        frame.margin = mg;
+        frame.body = .{ .x = lk.rect.x - wx, .y = lk.rect.y - wy, .w = lk.rect.w, .h = lk.rect.h };
+        if (app.hidden or app.anim != null) {
+            // The panel's layout stays where the panel is while the body
+            // shrinks to the capsule or grows back from it.
+            const sh = snap.toF(app.shown);
+            frame.content = .{ .x = sh.x - wx, .y = sh.y - wy, .w = sh.w, .h = sh.h };
         }
-        app.renderer.draw(app.current.width(), app.current.height(), &frame) catch |e| {
+        frame.content_alpha = lk.content;
+        if (lk.handle > 0) frame.handle = .{ .edge = app.dock_edge, .alpha = lk.handle, .level = app.handle_level, .pulse = lk.pulse };
+        app.renderer.draw(ww, wh, &frame) catch |e| {
             log.warn("drawing failed: {t}", .{e});
             return;
         };
         const alpha: u8 = @intCast(@as(u32, app.settings.transparency) * 255 / 100);
-        app.renderer.present(hwnd, .{ .x = app.current.left, .y = app.current.top }, alpha);
+        app.renderer.present(hwnd, .{ .x = @intFromFloat(wx), .y = @intFromFloat(wy) }, alpha);
     }
 
     /// Recomputes the size after a DPI or content change, keeping the
@@ -777,8 +890,8 @@ pub const App = struct {
             r = snap.clampInto(r, mons[snap.monitorFor(r, mons)].work);
         }
         app.shown = r;
-        app.anim = null;
-        const target = if (app.hidden) snap.hiddenRect(r, app.dock_edge, app.stripPx()) else r;
+        app.stopAnim();
+        const target = if (app.hidden) app.handleRect() else r;
         app.setWindowRect(target);
         app.redraw();
     }
@@ -794,55 +907,201 @@ pub const App = struct {
     }
 
     // --- Docking and animation -----------------------------------------------
+    //
+    // A window flush with an outer screen edge collapses into a small
+    // capsule, half past the edge. Resting the cursor on it brings the
+    // panel back out. Every animation is a `Tween`: positions come from the
+    // time since it started (the timer only decides how often a frame is
+    // drawn), and with "animate controls" off in Windows it jumps to the end.
 
-    pub fn startAnim(app: *App, to: Rect) void {
-        app.anim = .{ .from = app.current, .to = to, .start_ns = app.clock.nowNs() };
-        _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.animate), 15, null);
+    /// Where things settle with no animation running.
+    fn restLook(app: *const App) Look {
+        if (app.hidden) return .{ .rect = snap.toF(app.handleRect()), .content = 0, .handle = 1 };
+        return .{ .rect = snap.toF(app.current), .content = 1, .handle = 0 };
+    }
+
+    fn look(app: *const App) Look {
+        const a = app.anim orelse return app.restLook();
+        if (a.kind == .move) return app.restLook();
+        return a.at(app.tweenT(a));
+    }
+
+    fn tweenT(app: *const App, a: Tween) f32 {
+        const elapsed = app.clock.nowNs() -| a.start_ns;
+        return @as(f32, @floatFromInt(elapsed)) / @as(f32, @floatFromInt(@as(u64, a.ms) * std.time.ns_per_ms));
+    }
+
+    fn animationsOn(app: *const App) bool {
+        if (app.animations_override) |o| return o;
+        var on: w.BOOL = w.TRUE;
+        if (w.SystemParametersInfoW(w.SPI_GETCLIENTAREAANIMATION, 0, &on, 0) == 0) return true;
+        return on != 0;
+    }
+
+    fn startTween(app: *App, tw: Tween) void {
+        var t = tw;
+        t.start_ns = app.clock.nowNs();
+        if (!app.animationsOn()) {
+            app.stopAnim();
+            app.finishTween(t);
+            return;
+        }
+        app.anim = t;
+        const interval: u32 = if (t.kind == .flash) Motion.flash_frame_ms else Motion.frame_ms;
+        _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.animate), interval, null);
+    }
+
+    pub fn stopAnim(app: *App) void {
+        app.anim = null;
+        if (app.hwnd) |h| _ = w.KillTimer(h, @backingInt(Timer.animate));
     }
 
     fn stepAnim(app: *App) void {
-        const a = app.anim orelse {
-            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.animate));
-            return;
-        };
-        const elapsed = app.clock.nowNs() -| a.start_ns;
-        const t = @as(f32, @floatFromInt(elapsed)) / @as(f32, @floatFromInt(anim_ms * std.time.ns_per_ms));
-        const r = snap.animate(a.from, a.to, t);
-        app.current = r;
-        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+        const a = app.anim orelse return app.stopAnim();
+        const t = app.tweenT(a);
         if (t >= 1) {
-            app.anim = null;
-            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.animate));
-            if (app.hidden) app.redraw(); // switch to the strip
+            app.stopAnim();
+            return app.finishTween(a);
+        }
+        const lk = a.at(t);
+        if (a.kind == .move) {
+            app.moveWindowTo(snap.fromF(lk.rect));
+        } else {
+            app.current = snap.fromF(lk.rect);
+            app.redraw();
+        }
+    }
+
+    /// Lands a tween at its end and starts whatever follows it.
+    fn finishTween(app: *App, a: Tween) void {
+        switch (a.kind) {
+            .move => {
+                app.moveWindowTo(snap.fromF(a.to.rect));
+                app.landed();
+            },
+            .collapse => {
+                app.current = app.handleRect();
+                app.redraw();
+                // Dropped with the cursor on the spot the capsule now
+                // covers: wait until it moves away before reacting.
+                if (app.cursorOverWindow(true)) {
+                    app.need_leave = true;
+                    app.trackLeave();
+                }
+            },
+            .pop => app.startExpand(),
+            .expand => {
+                app.current = app.shown;
+                app.redraw();
+                app.trackLeave();
+                if (!app.cursorOverWindow(false)) app.scheduleHide();
+            },
+            .flash => app.redraw(),
         }
     }
 
     fn scheduleHide(app: *App) void {
         if (app.dock_edge == .none or app.hidden) return;
+        app.drop_collapse = false;
         _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.hide_delay), hide_delay_ms, null);
     }
 
-    fn collapse(app: *App) void {
-        if (app.dock_edge == .none or app.hidden or app.drag != null or app.in_menu) return;
-        if (app.cursorOverWindow()) return;
-        app.hidden = true;
-        app.startAnim(snap.hiddenRect(app.shown, app.dock_edge, app.stripPx()));
+    fn onHideTimer(app: *App) void {
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
+        const force = app.drop_collapse;
+        app.drop_collapse = false;
+        app.collapse(force);
     }
 
+    /// Shrinks the panel into the capsule on its edge. Unless `force`d,
+    /// not while the cursor is on it.
+    pub fn collapse(app: *App, force: bool) void {
+        if (app.dock_edge == .none or app.hidden or app.drag != null or app.in_menu) return;
+        if (!force and app.cursorOverWindow(false)) return;
+        if (app.anim) |a| if (a.kind == .move) return;
+        const from = app.look();
+        app.hidden = true;
+        app.handle_level = app.trafficLevel();
+        app.startTween(.{
+            .kind = .collapse,
+            .from = from,
+            .to = .{ .rect = snap.toF(app.handleRect()), .content = 0, .handle = 1 },
+            .start_ns = 0,
+            .ms = Motion.collapse_ms,
+            .overshoot = Motion.collapse_overshoot,
+            // The text goes in the first few frames, the mark comes in the
+            // last few: a short crossfade, never both at once.
+            .content_win = .{ 0, 0.22 },
+            .handle_win = .{ 0.62, 1 },
+        });
+    }
+
+    /// The capsule swells a little, then the panel grows out of it.
+    fn startPop(app: *App) void {
+        if (!app.hidden or app.anim != null) return;
+        const rest = app.restLook();
+        const ax: f32, const ay: f32 = switch (app.dock_edge) {
+            .left => .{ 0, 0.5 },
+            .right => .{ 1, 0.5 },
+            .top => .{ 0.5, 0 },
+            .bottom => .{ 0.5, 1 },
+            .none => .{ 0.5, 0.5 },
+        };
+        var to = rest;
+        to.rect = rest.rect.scaled(Motion.pop_scale, ax, ay);
+        app.startTween(.{ .kind = .pop, .from = rest, .to = to, .start_ns = 0, .ms = Motion.pop_ms });
+    }
+
+    fn startExpand(app: *App) void {
+        const from = app.look();
+        app.hidden = false;
+        app.startTween(.{
+            .kind = .expand,
+            .from = from,
+            .to = .{ .rect = snap.toF(app.shown), .content = 1, .handle = 0 },
+            .start_ns = 0,
+            .ms = Motion.expand_ms,
+            .overshoot = Motion.expand_overshoot,
+            .content_win = .{ 0.45, 1 },
+            .handle_win = .{ 0, 0.3 },
+        });
+    }
+
+    /// Brings the panel out now (tray, a second instance, the self-test).
     pub fn expand(app: *App) void {
         if (!app.hidden) return;
-        app.hidden = false;
-        if (app.anim) |a| app.current = snap.animate(a.from, a.to, 1);
-        app.anim = null;
-        app.redraw(); // full panel before it slides in
-        app.startAnim(app.shown);
-        app.trackLeave();
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hover));
+        app.hover_pending = false;
+        app.need_leave = false;
+        app.startExpand();
     }
 
-    fn cursorOverWindow(app: *App) bool {
+    fn trafficLevel(app: *const App) render.Handle.Level {
+        const m = &app.model;
+        if (m.rx_rate +| m.tx_rate < busy_rate) return .idle;
+        return if (m.rx_rate >= m.tx_rate) .down else .up;
+    }
+
+    /// While collapsed only the capsule's mark changes, and only when the
+    /// traffic level does: one short glow, then no timer runs at all.
+    pub fn updateHandle(app: *App) void {
+        const level = app.trafficLevel();
+        if (level == app.handle_level) return;
+        app.handle_level = level;
+        // A running move or morph draws it; a glow starts over.
+        if (app.anim) |a| if (a.kind != .flash) return;
+        const rest = app.restLook();
+        app.startTween(.{ .kind = .flash, .from = rest, .to = rest, .start_ns = 0, .ms = Motion.flash_ms });
+        app.redraw();
+    }
+
+    /// `with_margin`: count the shadow around it too (a bigger target for
+    /// the small capsule).
+    fn cursorOverWindow(app: *App, with_margin: bool) bool {
         var pt: w.POINT = .{};
         _ = w.GetCursorPos(&pt);
-        return app.current.containsPoint(pt.x, pt.y);
+        const r = if (with_margin) app.windowRectFor(app.current) else app.current;
+        return r.containsPoint(pt.x, pt.y);
     }
 
     fn trackLeave(app: *App) void {
@@ -855,35 +1114,63 @@ pub const App = struct {
 
     fn onMouseMove(app: *App) void {
         app.trackLeave();
-        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
-        if (app.hidden) return app.expand();
+        if (app.hidden) {
+            if (app.need_leave or app.hover_pending) return;
+            if (app.anim) |a| if (a.kind != .flash) return;
+            app.hover_pending = true;
+            _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.hover), hover_ms, null);
+            return;
+        }
+        // A drop onto the edge collapses even with the cursor still there.
+        if (!app.drop_collapse) _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
         app.dragStep();
+    }
+
+    fn onHoverTimer(app: *App) void {
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hover));
+        app.hover_pending = false;
+        if (!app.hidden or app.need_leave) return;
+        if (!app.cursorOverWindow(true)) return;
+        if (app.anim) |a| {
+            if (a.kind != .flash) return;
+            app.stopAnim();
+        }
+        app.startPop();
+    }
+
+    fn onMouseLeave(app: *App) void {
+        app.tracking_leave = false;
+        app.need_leave = false;
+        if (app.hover_pending) {
+            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hover));
+            app.hover_pending = false;
+        }
+        if (app.drag == null) app.scheduleHide();
     }
 
     /// Moves the window to follow the cursor. Driven both by mouse
     /// messages and by a timer, so the drag keeps going even when mouse
-    /// messages stop arriving (lost capture, fast movement).
+    /// messages stop arriving (lost capture, fast movement). Pushed past a
+    /// screen edge it stretches like a rubber band; where it lands is
+    /// decided when the button is released.
     fn dragStep(app: *App) void {
         const d = &(app.drag orelse return);
         var pt: w.POINT = .{};
         _ = w.GetCursorPos(&pt);
         if (!d.moved) {
-            const threshold = @max(3, @as(i32, @intFromFloat(3 * app.scale())));
+            const threshold = @max(3, app.dip(3));
             if (@abs(pt.x - d.start_x) < threshold and @abs(pt.y - d.start_y) < threshold) return;
             d.moved = true;
         }
         var r = app.current.moveTo(pt.x - d.grab_x, pt.y - d.grab_y);
-        var buf: [16]snap.Monitor = undefined;
-        const mons = monitors(&buf);
-        const keep_inside = !app.settings.allow_out_of_border;
-        if (app.settings.snap_to_edges) {
-            r = snap.snapMove(r, mons, @intFromFloat(snap_threshold_dip * app.scale()), keep_inside);
-        } else if (keep_inside) {
-            r = snap.clampInto(r, mons[snap.monitorFor(r, mons)].work);
+        if (!app.settings.allow_out_of_border) {
+            var buf: [16]snap.Monitor = undefined;
+            const mons = monitors(&buf);
+            const work = mons[snap.monitorFor(r, mons)].work;
+            r = snap.rubberBand(r, work, @floatFromInt(app.dip(snap_zone_dip)), rubber_factor);
         }
         if (r.eql(app.current)) return;
-        app.current = r;
-        _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+        app.moveWindowTo(r);
     }
 
     fn primaryButtonDown() bool {
@@ -902,6 +1189,16 @@ pub const App = struct {
 
     fn onLButtonDown(app: *App) void {
         if (app.settings.lock_window_pos or app.hidden) return;
+        // Only the panel itself, not its shadow, picks the window up.
+        if (!app.cursorOverWindow(false)) return;
+        if (app.anim) |a| {
+            app.stopAnim();
+            // Caught mid-spring it stays where it is; growing out of the
+            // capsule it is finished at once.
+            if (a.kind != .move) app.finishTween(a);
+        }
+        app.drop_collapse = false;
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
         var pt: w.POINT = .{};
         _ = w.GetCursorPos(&pt);
         app.drag = .{
@@ -925,12 +1222,67 @@ pub const App = struct {
             _ = app.pluginMouse(.left_click);
             return;
         }
+        // Moving to a screen with another scale is applied only now, so
+        // the panel does not change size under the cursor mid-drag.
+        const dpi = app.windowDpi();
+        if (dpi != app.dpi) {
+            const old_w = app.current.width();
+            const old_h = app.current.height();
+            app.dpi = dpi;
+            app.renderer.setScale(app.scale()) catch {};
+            const size = app.sizeForDpi(dpi);
+            var pt: w.POINT = .{};
+            _ = w.GetCursorPos(&pt);
+            const gx = @divTrunc(d.grab_x * size[0], @max(old_w, 1));
+            const gy = @divTrunc(d.grab_y * size[1], @max(old_h, 1));
+            app.setWindowRect(.{ .left = pt.x - gx, .top = pt.y - gy, .right = pt.x - gx + size[0], .bottom = pt.y - gy + size[1] });
+            app.redraw();
+        }
+        app.dropAt(app.current);
+    }
+
+    /// Where a dragged window released at `r` comes to rest: within the
+    /// snap zone of an edge it springs onto it (bouncing off the edge, never
+    /// past it); stretched past an edge it springs back.
+    pub fn dropAt(app: *App, r: Rect) void {
+        var buf: [16]snap.Monitor = undefined;
+        const mons = monitors(&buf);
+        const work = mons[snap.monitorFor(r, mons)].work;
+        const keep_inside = !app.settings.allow_out_of_border;
+        var target = r;
+        if (app.settings.snap_to_edges) {
+            target = snap.snapMove(r, mons, app.dip(snap_zone_dip), keep_inside);
+        } else if (keep_inside) {
+            target = snap.clampInto(r, work);
+        }
+        if (!r.eql(app.current)) app.moveWindowTo(r);
+        if (target.eql(r)) return app.landed();
+        const inside = target.left >= work.left and target.top >= work.top and target.right <= work.right and target.bottom <= work.bottom;
+        const from: Look = .{ .rect = snap.toF(r), .content = 1, .handle = 0 };
+        app.startTween(.{
+            .kind = .move,
+            .from = from,
+            .to = .{ .rect = snap.toF(target), .content = 1, .handle = 0 },
+            .start_ns = 0,
+            .ms = Motion.snap_ms,
+            .overshoot = Motion.snap_overshoot,
+            .bounce = if (inside) snap.toF(work) else null,
+        });
+    }
+
+    /// After a drop: remember the spot, and dock (and soon collapse) when
+    /// it is flush with an outer screen edge.
+    fn landed(app: *App) void {
         app.shown = app.current;
         var buf: [16]snap.Monitor = undefined;
         app.dock_edge = if (app.autoHideAllowed()) snap.hideEdge(app.shown, monitors(&buf)) else .none;
         app.settings.docked_edge = app.dock_edge;
         app.applyStyles();
         app.saveSettings();
+        if (app.dock_edge != .none) {
+            app.drop_collapse = true;
+            _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.hide_delay), drop_hide_ms, null);
+        }
     }
 
     fn onDoubleClick(app: *App) void {
@@ -1051,7 +1403,7 @@ pub const App = struct {
         const cmd = w.TrackPopupMenu(menu, w.TPM_RIGHTBUTTON | w.TPM_RETURNCMD | w.TPM_NONOTIFY, pt.x, pt.y, 0, owner, null);
         _ = w.PostMessageW(owner, 0, 0, 0); // WM_NULL, see KB135788
         if (cmd > 0) app.runCommand(@intCast(cmd), names.items);
-        if (!app.cursorOverWindow()) app.scheduleHide();
+        if (!app.cursorOverWindow(false)) app.scheduleHide();
     }
 
     fn check(on: bool) u32 {
@@ -1714,23 +2066,13 @@ pub const App = struct {
     }
 
     fn onDpiChanged(app: *App, wp: w.WPARAM, lp: w.LPARAM) void {
+        // Mid-drag the new size waits for the button to be released.
+        if (app.drag != null) return;
         app.dpi = w.hiword(wp);
         app.renderer.setScale(app.scale()) catch {};
         const suggested: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
         if (app.drag == null and !app.hidden and app.anim == null) {
-            app.shown = app.shown.moveTo(suggested.left, suggested.top);
-        }
-        if (app.drag != null) {
-            // Mid-drag: keep following the cursor with the new size.
-            const size = app.sizeForDpi(app.dpi);
-            app.current.right = app.current.left + size[0];
-            app.current.bottom = app.current.top + size[1];
-            app.drag.?.grab_x = @min(app.drag.?.grab_x, size[0] - 1);
-            app.drag.?.grab_y = @min(app.drag.?.grab_y, size[1] - 1);
-            app.setWindowRect(app.current);
-            app.shown = app.current;
-            app.redraw();
-            return;
+            app.shown = app.shown.moveTo(suggested.left + app.marginPx(), suggested.top + app.marginPx());
         }
         app.relayout();
     }
@@ -1755,10 +2097,8 @@ pub const App = struct {
             w.WM_TIMER => switch (@as(Timer, @fromBackingInt(@intCast(wp)))) {
                 .sample => app.sample(),
                 .animate => app.stepAnim(),
-                .hide_delay => {
-                    _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
-                    app.collapse();
-                },
+                .hide_delay => app.onHideTimer(),
+                .hover => app.onHoverTimer(),
                 .housekeeping => app.housekeeping(),
                 .update => {
                     _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.update), 10 * 60 * 1000, null);
@@ -1769,10 +2109,7 @@ pub const App = struct {
                 _ => return null,
             },
             w.WM_MOUSEMOVE => app.onMouseMove(),
-            w.WM_MOUSELEAVE => {
-                app.tracking_leave = false;
-                if (app.drag == null) app.scheduleHide();
-            },
+            w.WM_MOUSELEAVE => app.onMouseLeave(),
             w.WM_LBUTTONDOWN => app.onLButtonDown(),
             w.WM_LBUTTONUP => app.onLButtonUp(),
             // Losing capture does not end a drag; the drag timer notices

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 pub const Edge = @import("settings.zig").Edge;
+const motion = @import("motion.zig");
 
 pub const Rect = struct {
     left: i32,
@@ -161,6 +162,53 @@ pub fn hiddenRect(win: Rect, edge: Edge, visible: i32) Rect {
     };
 }
 
+/// The small capsule a docked window shrinks into: `long` x `thick`
+/// pixels across the edge, centred on the window, with only `visible`
+/// pixels on screen (half a dot peeking out).
+pub fn handleRect(win: Rect, edge: Edge, long: i32, thick: i32, visible: i32) Rect {
+    const cy = win.top + @divFloor(win.height() - long, 2);
+    const cx = win.left + @divFloor(win.width() - long, 2);
+    const hide = thick - visible;
+    return switch (edge) {
+        .none => win,
+        .left => .{ .left = win.left - hide, .top = cy, .right = win.left + visible, .bottom = cy + long },
+        .right => .{ .left = win.right - visible, .top = cy, .right = win.right + hide, .bottom = cy + long },
+        .top => .{ .left = cx, .top = win.top - hide, .right = cx + long, .bottom = win.top + visible },
+        .bottom => .{ .left = cx, .top = win.bottom - visible, .right = cx + long, .bottom = win.bottom + hide },
+    };
+}
+
+/// While dragging, a window pushed past an edge of `area` only goes a
+/// little way past it and resists more the further it is pushed.
+pub fn rubberBand(win: Rect, area: Rect, limit: f32, factor: f32) Rect {
+    const band = struct {
+        fn f(d: i32, l: f32, k: f32) i32 {
+            return @intFromFloat(@round(motion.rubber(@floatFromInt(d), l, k)));
+        }
+    }.f;
+    var x = win.left;
+    var y = win.top;
+    if (win.width() <= area.width()) {
+        if (win.left < area.left) x = area.left - band(area.left - win.left, limit, factor);
+        if (win.right > area.right) x = area.right - win.width() + band(win.right - area.right, limit, factor);
+    }
+    if (win.height() <= area.height()) {
+        if (win.top < area.top) y = area.top - band(area.top - win.top, limit, factor);
+        if (win.bottom > area.bottom) y = area.bottom - win.height() + band(win.bottom - area.bottom, limit, factor);
+    }
+    return win.moveTo(x, y);
+}
+
+pub fn toF(r: Rect) motion.FRect {
+    return .{ .x = @floatFromInt(r.left), .y = @floatFromInt(r.top), .w = @floatFromInt(r.width()), .h = @floatFromInt(r.height()) };
+}
+
+pub fn fromF(r: motion.FRect) Rect {
+    const l: i32 = @intFromFloat(@round(r.x));
+    const t: i32 = @intFromFloat(@round(r.y));
+    return .{ .left = l, .top = t, .right = l + @as(i32, @intFromFloat(@round(r.w))), .bottom = t + @as(i32, @intFromFloat(@round(r.h))) };
+}
+
 /// Puts a (possibly resized) window back against `edge` of the monitor it
 /// is on, e.g. after a DPI change. Returns null if hiding is no longer
 /// possible there (the monitor layout changed).
@@ -293,4 +341,23 @@ test "animation ends at the target" {
     try testing.expect(animate(a, b, 1).eql(b));
     const mid = animate(a, b, 0.5);
     try testing.expect(mid.left < 0 and mid.left > -96);
+}
+
+test "handle peeks out half way, centred on the window" {
+    const win = rect(0, 300, 152, 360);
+    try testing.expect(handleRect(win, .left, 36, 14, 7).eql(rect(-7, 312, 7, 348)));
+    const rw = rect(1768, 300, 1920, 360);
+    try testing.expect(handleRect(rw, .right, 36, 14, 7).eql(rect(1913, 312, 1927, 348)));
+    const tw = rect(800, 0, 952, 60);
+    try testing.expect(handleRect(tw, .top, 36, 14, 7).eql(rect(858, -7, 894, 7)));
+}
+
+test "rubber band past the work area" {
+    const area = rect(0, 0, 1920, 1040);
+    const pushed = rubberBand(rect(-100, 300, 52, 360), area, 24, 0.35);
+    try testing.expect(pushed.left < 0 and pushed.left > -24);
+    try testing.expect(rubberBand(rect(10, 10, 60, 60), area, 24, 0.35).eql(rect(10, 10, 60, 60)));
+    const low = rubberBand(rect(100, 1030, 200, 1090), area, 24, 0.35);
+    try testing.expect(low.bottom > 1040 and low.bottom < 1064);
+    try testing.expect(fromF(toF(low)).eql(low));
 }

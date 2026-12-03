@@ -34,6 +34,12 @@ pub const Smoke = struct {
     // CPU temperature.
     temp_wait: u8 = 0,
     update_wait: u8 = 0,
+    // Docking.
+    dock_edge: core.settings.Edge = .none,
+    drop_target: ?snap.Rect = null,
+    wait: u8 = 0,
+    flashes: u32 = 0,
+    cpu_start: CpuMark = .{},
 
     fn check(s: *Smoke, ok: bool, comptime what: []const u8, args: anytype) void {
         s.checks += 1;
@@ -380,6 +386,73 @@ pub const Smoke = struct {
         s.n -= 1;
     }
 
+    /// Released a little way from the edge it docked to earlier, the
+    /// window springs onto the edge.
+    fn dropNearEdge(s: *Smoke, app: *App) void {
+        if (s.dock_edge == .none) return;
+        if (app.hidden) app.expand();
+        app.stopAnim();
+        var buf: [16]snap.Monitor = undefined;
+        const mons = app_mod.monitors(&buf);
+        const away: i32 = @intFromFloat(14 * app.scale());
+        const r = switch (s.dock_edge) {
+            .left => app.shown.moveTo(app.shown.left + away, app.shown.top),
+            .right => app.shown.moveTo(app.shown.left - away, app.shown.top),
+            else => app.shown,
+        };
+        app.setWindowRect(r);
+        app.dropAt(r);
+        s.check(app.anim != null and app.anim.?.kind == .move, "released near the edge, it springs over", .{});
+        s.drop_target = snap.snapMove(r, mons, @intFromFloat(24 * app.scale()), true);
+    }
+
+    fn checkLanding(s: *Smoke, app: *App) void {
+        const t = s.drop_target orelse return;
+        s.check(app.anim == null or app.anim.?.kind != .move, "the spring has settled", .{});
+        s.check(app.shown.eql(t), "landed flush with the edge ({any}, want {any})", .{ app.shown, t });
+        s.check(app.dock_edge == s.dock_edge, "dropped on the edge, it docks ({t})", .{app.dock_edge});
+        s.wait = 0;
+    }
+
+    fn waitCollapsed(s: *Smoke, app: *App) void {
+        if (s.drop_target == null) return;
+        if (app.hidden and app.anim == null) {
+            const want = app.windowRectFor(app.handleRect());
+            const wr = windowRect(app.hwnd.?);
+            s.check(wr.eql(want), "dropped on the edge, it shrinks into half a dot ({any}, want {any})", .{ wr, want });
+            return;
+        }
+        s.wait += 1;
+        if (s.wait >= 10) {
+            s.check(false, "dropped on the edge, it collapses within 4 s (hidden={} anim={})", .{ app.hidden, app.anim != null });
+            return;
+        }
+        s.n -= 1;
+    }
+
+    fn trafficFlash(s: *Smoke, app: *App) void {
+        if (!app.hidden) return;
+        const before = app.handle_level;
+        const busy = before == .idle;
+        app.model.rx_rate = if (busy) 4 * 1024 * 1024 else 0;
+        app.model.tx_rate = if (busy) 64 * 1024 else 0;
+        app.updateHandle();
+        if (app.handle_level != before and app.anim != null and app.anim.?.kind == .flash) s.flashes += 1;
+    }
+
+    /// With "animate controls" off in Windows, everything jumps to its end.
+    fn animationsOff(s: *Smoke, app: *App) void {
+        if (s.dock_edge == .none) return;
+        app.animations_override = false;
+        defer app.animations_override = null;
+        app.expand();
+        s.check(!app.hidden and app.anim == null and app.current.eql(app.shown), "animations off: the panel comes out at once", .{});
+        app.collapse(true);
+        const want = app.windowRectFor(app.handleRect());
+        s.check(app.hidden and app.anim == null and windowRect(app.hwnd.?).eql(want), "animations off: it collapses at once", .{});
+        app.expand();
+    }
+
     pub fn step(s: *Smoke, app: *App) void {
         const hwnd = app.hwnd.?;
         defer s.n += 1;
@@ -414,7 +487,7 @@ pub const Smoke = struct {
                 app.relayout();
                 const want = app.sizeForDpi(144);
                 s.check(app.current.width() == want[0] and app.current.height() == want[1], "150% DPI size {d}x{d} (want {d}x{d})", .{ app.current.width(), app.current.height(), want[0], want[1] });
-                s.check(app.renderer.width == want[0], "surface follows DPI", .{});
+                s.check(app.renderer.width == want[0] + 2 * app.marginPx(), "surface follows DPI (panel and its shadow)", .{});
             },
             3 => {
                 app.dpi = w.USER_DEFAULT_SCREEN_DPI;
@@ -448,23 +521,27 @@ pub const Smoke = struct {
                 s.check(edge != .none, "found an outer edge to dock to ({t})", .{edge});
                 if (edge == .none) return;
                 app.dock_edge = edge;
-                app.hidden = true;
-                s.docked_target = snap.hiddenRect(app.shown, edge, app.stripPx());
-                app.startAnim(s.docked_target.?);
+                s.dock_edge = edge;
+                // Animated whatever the machine's visual-effects setting.
+                app.animations_override = true;
+                app.collapse(true);
+                s.check(app.hidden and app.anim != null, "collapsing is animated", .{});
+                s.docked_target = app.windowRectFor(app.handleRect());
             },
             5 => {
                 if (s.docked_target) |t| {
-                    var wr: w.RECT = .{};
-                    _ = w.GetWindowRect(hwnd, &wr);
-                    s.check(app.anim == null and wr.left == t.left and wr.top == t.top, "collapsed to the edge (at {d},{d}, want {d},{d})", .{ wr.left, wr.top, t.left, t.top });
+                    const wr = windowRect(hwnd);
+                    s.check(app.anim == null and wr.eql(t), "collapsed into the capsule on the edge (at {any}, want {any})", .{ wr, t });
+                    s.check(app.renderer.width == t.width() and app.renderer.height == t.height(), "the capsule's surface is its own size ({d}x{d})", .{ app.renderer.width, app.renderer.height });
                     app.expand();
+                    s.check(!app.hidden and app.anim != null, "coming back out is animated", .{});
                 }
             },
             6 => {
                 if (s.docked_target != null) {
-                    var wr: w.RECT = .{};
-                    _ = w.GetWindowRect(hwnd, &wr);
-                    s.check(!app.hidden and wr.left == app.shown.left and wr.top == app.shown.top, "slid back out (at {d},{d})", .{ wr.left, wr.top });
+                    const wr = windowRect(hwnd);
+                    const want = app.windowRectFor(app.shown);
+                    s.check(!app.hidden and app.anim == null and wr.eql(want), "grew back into the panel (at {any}, want {any})", .{ wr, want });
                 }
                 for ([_]core.settings.Theme{ .light, .dark, .system }) |t| {
                     app.settings.theme = t;
@@ -555,6 +632,34 @@ pub const Smoke = struct {
                 // ...and left running at exit, it is cancelled there.
                 app.startUpdateCheck(false);
             },
+            23 => s.dropNearEdge(app),
+            24 => s.checkLanding(app),
+            25 => s.waitCollapsed(app),
+            26 => {
+                s.flashes = 0;
+                s.cpu_start = .now();
+            },
+            // Ten steps (4 s) of traffic changing every step: the worst case
+            // for the capsule, one glow each time.
+            27...36 => s.trafficFlash(app),
+            37 => {
+                const busy = s.cpu_start.percentSince();
+                log.info("cpu while collapsed with traffic changing every {d} ms: {d:.2}% of one core ({d} glows)", .{ step_ms, busy, s.flashes });
+                s.check(busy < 10, "collapsed with traffic: {d:.2}% CPU", .{busy});
+                s.check(s.flashes >= 8, "the capsule lit up on traffic changes ({d})", .{s.flashes});
+            },
+            38 => {
+                // The last glow is over and no timer keeps drawing.
+                s.check(app.anim == null, "no animation left running while collapsed", .{});
+                s.cpu_start = .now();
+            },
+            39...43 => {},
+            44 => {
+                const idle = s.cpu_start.percentSince();
+                log.info("cpu while collapsed and idle: {d:.2}% of one core", .{idle});
+                s.check(idle < 5, "collapsed and idle: {d:.2}% CPU", .{idle});
+                s.animationsOff(app);
+            },
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});
@@ -565,6 +670,36 @@ pub const Smoke = struct {
                 _ = w.DestroyWindow(hwnd);
             },
         }
+    }
+};
+
+fn windowRect(hwnd: w.HWND) snap.Rect {
+    var r: w.RECT = .{};
+    _ = w.GetWindowRect(hwnd, &r);
+    return .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom };
+}
+
+/// This process's CPU time against the wall clock.
+const CpuMark = struct {
+    cpu: u64 = 0,
+    wall: u64 = 0,
+
+    fn now() CpuMark {
+        var c: w.FILETIME = .{};
+        var e: w.FILETIME = .{};
+        var k: w.FILETIME = .{};
+        var u: w.FILETIME = .{};
+        _ = w.GetProcessTimes(w.GetCurrentProcess(), &c, &e, &k, &u);
+        var wall: w.FILETIME = .{};
+        w.GetSystemTimeAsFileTime(&wall);
+        return .{ .cpu = k.toU64() + u.toU64(), .wall = wall.toU64() };
+    }
+
+    fn percentSince(start: CpuMark) f64 {
+        const end = now();
+        const wall = end.wall -| start.wall;
+        if (wall == 0) return 0;
+        return @as(f64, @floatFromInt(end.cpu -| start.cpu)) * 100 / @as(f64, @floatFromInt(wall));
     }
 };
 

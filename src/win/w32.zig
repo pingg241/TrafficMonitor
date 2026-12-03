@@ -478,6 +478,9 @@ pub extern "user32" fn FindWindowW(class: ?LPCWSTR, title: ?LPCWSTR) callconv(.w
 pub extern "user32" fn RegisterWindowMessageW(name: LPCWSTR) callconv(.winapi) u32;
 pub extern "user32" fn GetSystemMetrics(index: i32) callconv(.winapi) i32;
 pub extern "user32" fn GetDoubleClickTime() callconv(.winapi) u32;
+pub extern "user32" fn SystemParametersInfoW(action: u32, param: u32, pv: ?*anyopaque, win_ini: u32) callconv(.winapi) BOOL;
+/// Whether controls and windows animate (Settings > Accessibility > Visual effects).
+pub const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
 
 // Present on Windows 10 1607+; resolved at run time so older systems and
 // Wine still start.
@@ -670,6 +673,7 @@ pub extern "kernel32" fn CreateFileW(name: LPCWSTR, access: u32, share: u32, sa:
 pub extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetModuleHandleExW(flags: u32, name: ?*const anyopaque, module: *?HINSTANCE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn GetProcessTimes(process: HANDLE, creation: *FILETIME, exit: *FILETIME, kernel: *FILETIME, user: *FILETIME) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 
@@ -907,6 +911,12 @@ pub const gdip = struct {
     pub extern "gdiplus" fn GdipGetImageHeight(image: *Image, h: *u32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipDrawImageRectI(g: *Graphics, image: *Image, x: i32, y: i32, w: i32, h: i32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipSetCompositingMode(g: *Graphics, mode: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipAddPathCurve2(path: *Path, points: [*]const PointF, count: i32, tension: f32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipTranslateWorldTransform(g: *Graphics, dx: f32, dy: f32, order: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipResetWorldTransform(g: *Graphics) callconv(.winapi) Status;
+    pub const MatrixOrderPrepend: i32 = 0;
+    pub extern "gdiplus" fn GdipSaveImageToFile(image: *Image, filename: LPCWSTR, encoder: *const GUID, params: ?*anyopaque) callconv(.winapi) Status;
+    pub const PixelFormat32bppARGB: i32 = 0x26200A;
     pub const DashStyleDot: i32 = 2;
     pub const CombineModeReplace: i32 = 0;
     pub const CombineModeIntersect: i32 = 1;
