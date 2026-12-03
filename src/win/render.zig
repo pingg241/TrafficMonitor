@@ -542,7 +542,11 @@ const Ctx = struct {
             const y = pad_y + row_h * @as(f32, @floatFromInt(i));
             c.chip(pad_x, y, row_h, is_up, if (is_up) pal.up else pal.down, f.dark);
             const tx = pad_x + chip_w + c.s(4);
-            c.text(if (is_up) f.up_text else f.down_text, c.r.value_font.?, c.r.right.?, tx, y, c.w - pad_x - tx, row_h, pal.text);
+            const value = if (is_up) f.up_text else f.down_text;
+            // The graph runs behind the numbers: a halo in the panel's
+            // colour keeps them readable over any curve.
+            if (f.graph != null) c.halo(value, c.r.value_font.?, c.r.right.?, tx, y, c.w - pad_x - tx, row_h, pal.bg);
+            c.text(value, c.r.value_font.?, c.r.right.?, tx, y, c.w - pad_x - tx, row_h, pal.text);
         }
 
         if (f.details) {
@@ -600,6 +604,16 @@ const Ctx = struct {
                 y += item_h;
             }
         }
+    }
+
+    /// The text drawn in `color` around its own outline (eight small
+    /// offsets), so lines and fills behind it stop short of the glyphs.
+    fn halo(c: Ctx, utf8: []const u8, font: *g.Font, fmt: *g.StringFormat, x: f32, y: f32, width: f32, h: f32, color: u32) void {
+        const d = c.s(1.6);
+        const k = d * 0.7071;
+        const offsets = [_][2]f32{ .{ d, 0 }, .{ -d, 0 }, .{ 0, d }, .{ 0, -d }, .{ k, k }, .{ -k, k }, .{ k, -k }, .{ -k, -k } };
+        const ring = withAlpha(color, 0xE6);
+        for (offsets) |o| c.text(utf8, font, fmt, x + o[0], y + o[1], width, h, ring);
     }
 
     /// A small tinted capsule with an arrow, in front of a speed.
