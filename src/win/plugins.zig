@@ -39,7 +39,7 @@ pub const Notify = struct {
 
 /// Rows shown in the window at most.
 pub const max_rows = 16;
-const text_len = 64;
+pub const text_len = 64;
 
 const HostImpl = extern struct {
     base: abi.Host,
@@ -58,6 +58,8 @@ pub const Plugins = struct {
     drawer: DrawerImpl,
 
     hwnd: ?w.HWND = null,
+    /// The taskbar window while it exists.
+    taskbar_hwnd: ?w.HWND = null,
     dpi: u32 = w.USER_DEFAULT_SCREEN_DPI,
     /// ARGB.
     accent: u32 = 0xFF2F80ED,
@@ -244,7 +246,7 @@ pub const Plugins = struct {
         return p.rows[0..n];
     }
 
-    fn textUtf8(p: *Plugins, ref: host.ItemRef, kind: host.TextKind, out: *[text_len * 3]u8) ?[]const u8 {
+    pub fn textUtf8(p: *Plugins, ref: host.ItemRef, kind: host.TextKind, out: *[text_len * 3]u8) ?[]const u8 {
         var buf: [text_len]u16 = undefined;
         const s = p.mgr.text(ref, kind, &buf) orelse return null;
         return out[0..std.unicode.wtf16LeToWtf8(out, s)];
@@ -268,6 +270,11 @@ pub const Plugins = struct {
     fn drawRow(ctx: *anyopaque, row: usize, t: *const render.Target) void {
         const p: *Plugins = @ptrCast(@alignCast(ctx));
         const ref = p.rowItem(row) orelse return;
+        p.drawItem(ref, t);
+    }
+
+    /// Lets a custom-drawn item draw itself into `t`.
+    pub fn drawItem(p: *Plugins, ref: host.ItemRef, t: *const render.Target) void {
         p.target = t;
         defer p.target = null;
         _ = g.GdipSetClipRectI(t.graphics, t.x, t.y, t.w, t.h, g.CombineModeReplace);
@@ -460,8 +467,8 @@ const host_vtable: abi.Host.VTable = .{
         }
     }.f,
     .GetTaskbarWindowHwnd = struct {
-        fn f(_: *abi.Host) callconv(abi.cc) abi.Hwnd {
-            return null;
+        fn f(h: *abi.Host) callconv(abi.cc) abi.Hwnd {
+            return @ptrCast(ownerH(h).taskbar_hwnd);
         }
     }.f,
 };

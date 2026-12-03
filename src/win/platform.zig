@@ -130,3 +130,36 @@ pub fn fullscreenAppRunning() bool {
     if (w.SHQueryUserNotificationState(&state) != 0) return false;
     return state == w.QUNS_BUSY or state == w.QUNS_RUNNING_D3D_FULL_SCREEN or state == w.QUNS_PRESENTATION_MODE;
 }
+
+fn userDword(subkey: [:0]const u16, value: [:0]const u16) ?u32 {
+    var v: u32 = 0;
+    var size: u32 = @sizeOf(u32);
+    if (w.RegGetValueW(w.HKEY_CURRENT_USER, subkey, value, w.RRF_RT_REG_DWORD, null, &v, &size) != w.ERROR_SUCCESS) return null;
+    return v;
+}
+
+/// True when the taskbar is dark. It follows the "Windows mode", which
+/// can differ from the apps' mode; without the value it is dark.
+pub fn taskbarDark() bool {
+    const v = userDword(L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), L("SystemUsesLightTheme")) orelse return true;
+    return v == 0;
+}
+
+const explorer_advanced = L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+
+/// Windows 11: taskbar icons centred (the default).
+pub fn taskbarCentered() bool {
+    return (userDword(explorer_advanced, L("TaskbarAl")) orelse 1) != 0;
+}
+
+/// Windows 11: the widgets button is shown (the default).
+pub fn taskbarWidgets() bool {
+    return (userDword(explorer_advanced, L("TaskbarDa")) orelse 1) != 0;
+}
+
+/// The Windows build number (22000 and up is Windows 11).
+pub fn windowsBuild() u32 {
+    var info: w.OSVERSIONINFOW = .{};
+    if (w.RtlGetVersion(&info) != 0) return 0;
+    return info.dwBuildNumber;
+}

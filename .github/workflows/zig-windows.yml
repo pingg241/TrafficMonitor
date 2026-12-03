@@ -88,6 +88,8 @@ jobs:
             @{ name = 'tm_test'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /Foobj\tm_test.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test.dll' },
             @{ name = 'tm_test_crash_av'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_AV /Foobj\tm_av.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_av.dll' },
             @{ name = 'tm_test_crash_throw'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_THROW /Foobj\tm_throw.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_throw.dll' },
+            @{ name = 'tm_test_crash_stack'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_STACK /Foobj\tm_stack.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_stack.dll' },
+            @{ name = 'tm_test_crash_stack2'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_STACK /Foobj\tm_stack2.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_stack2.dll' },
             @{ name = 'tm_test_v1'; cmd = 'cl /nologo /LD /O2 /utf-8 /W3 /Foobj\tm_v1.obj tests\plugins\test_plugin_v1.c gdi32.lib user32.lib /Feplugins-msvc\tm_test_v1.dll' }
           )
           $jobs += @{ name = 'PluginDemo'; cmd = "msbuild PluginDemo\PluginDemo.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:SolutionDir=$pwd/" }
@@ -122,6 +124,9 @@ jobs:
             $dir = Join-Path $env:RUNNER_TEMP "smoke-$kind"
             New-Item -ItemType Directory -Force $dir | Out-Null
             $exe = "out-$kind\bin\TrafficMonitor.exe"
+            # The debug run also ends explorer to check that the taskbar
+            # window finds the new taskbar (never done outside CI).
+            $env:TM_SMOKE_RESTART_EXPLORER = if ($kind -eq 'debug') { '1' } else { '0' }
             $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test', "`"$dir`"" -PassThru -Wait -RedirectStandardError "smoke-$kind.log"
             $code = $p.ExitCode
             "## Smoke test ($kind): exit $code" >> $env:GITHUB_STEP_SUMMARY
@@ -141,8 +146,19 @@ jobs:
               'tm_test.dll' = 'ok   plugin tm_test loaded';
               'tm_test_crash_av.dll' = 'ok   crashing plugin switched off';
               'tm_test_crash_throw.dll' = 'ok   plugin throwing a C\+\+ exception switched off';
+              'tm_test_crash_stack.dll' = 'ok   stack overflow in tm_test_crash_stack.dll';
+              'tm_test_crash_stack2.dll' = 'ok   stack overflow in tm_test_crash_stack2.dll';
               'tm_test_v1.dll' = 'ok   API 1 plugin loaded';
               'PluginDemo.dll' = 'ok   PluginDemo loaded'
+            }
+            # The taskbar window: drawn, and after explorer restarts back
+            # in the new taskbar.
+            if (-not (Select-String -Path "smoke-$kind.log" -Pattern 'ok   taskbar window drawn' -Quiet)) {
+              Write-Output "::error title=smoke $kind::taskbar window was not drawn"; $failed = $true
+            }
+            $embedded = Select-String -Path "smoke-$kind.log" -Pattern 'ok   embedded in the taskbar' -Quiet
+            if ($kind -eq 'debug' -and $embedded -and -not (Select-String -Path "smoke-$kind.log" -Pattern 'ok   taskbar window back in the new taskbar' -Quiet)) {
+              Write-Output "::error title=smoke $kind::no check of the taskbar window after explorer restarted"; $failed = $true
             }
             foreach ($f in $want.Keys) {
               if (Test-Path "out-$kind\bin\plugins\$f") {
@@ -150,6 +166,28 @@ jobs:
                   Write-Output "::error title=smoke $kind::no passing check for $f"; $failed = $true
                 }
               }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      # Faults in our own code are written to crash.log with a minidump.
+      - name: Crash report
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          foreach ($kind in 'debug', 'release') {
+            $dir = Join-Path $env:RUNNER_TEMP "crash-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $p = Start-Process -FilePath "out-$kind\bin\TrafficMonitor.exe" -ArgumentList '--crash-test', "`"$dir`"" -PassThru -Wait
+            $code = '0x{0:X8}' -f $p.ExitCode
+            $logf = Join-Path $dir 'crash.log'
+            $dump = Join-Path $dir 'TrafficMonitor.dmp'
+            $line = if (Test-Path $logf) { (Get-Content $logf) -join ' / ' } else { '(no crash.log)' }
+            $size = if (Test-Path $dump) { (Get-Item $dump).Length } else { 0 }
+            if ($code -eq '0xC0000005' -and $line -match 'exception 0xC0000005' -and $size -gt 0) {
+              Write-Output "::notice title=crash report $kind::exit $code, $line, dump $size bytes"
+            } else {
+              Write-Output "::error title=crash report $kind::exit $code, $line, dump $size bytes"; $failed = $true
             }
           }
           if ($failed) { exit 1 }
@@ -165,4 +203,6 @@ jobs:
             plugins-msvc/*.dll
             tests.log
             smoke-*.log
+            ${{ runner.temp }}/smoke-*/crash.log
+            ${{ runner.temp }}/smoke-*/TrafficMonitor.dmp
           if-no-files-found: warn

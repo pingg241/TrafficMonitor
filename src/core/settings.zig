@@ -142,6 +142,24 @@ pub const Settings = struct {
     /// plugins' items are shown until hidden.
     plugin_hidden_items: FixedString(1024) = .{},
 
+    // Taskbar window (old keys)
+    show_taskbar_wnd: bool = false,
+    /// Bit mask of built-in items (`taskbar_layout.Builtin`).
+    tbar_display_item: u32 = 0b11,
+    /// Plugin item ids shown in the taskbar window, comma-separated.
+    tbar_plugin_items: FixedString(1024) = .{},
+    tbar_wnd_on_left: bool = false,
+    tbar_wnd_snap: bool = false,
+    tbar_horizontal_arrange: bool = false,
+    tbar_speed_short_mode: bool = true,
+    tbar_item_space: u8 = 8,
+    tbar_offset_x: i16 = 0,
+    tbar_offset_y: i16 = 0,
+    tbar_left_space_win11: u16 = 160,
+    tbar_right_space_win11: u16 = 280,
+    tbar_avoid_widgets: bool = false,
+    tbar_double_click_action: DoubleClick = .connection_info,
+
     pub const Key = struct { section: []const u8, name: []const u8 };
 
     pub const keys = .{
@@ -178,6 +196,20 @@ pub const Settings = struct {
         .snap_to_edges = Key{ .section = "zig", .name = "snap_to_edges" },
         .plugin_disabled = Key{ .section = "config", .name = "plugin_disabled" },
         .plugin_hidden_items = Key{ .section = "zig", .name = "plugin_hidden_items" },
+        .show_taskbar_wnd = Key{ .section = "config", .name = "show_task_bar_wnd" },
+        .tbar_display_item = Key{ .section = "task_bar", .name = "tbar_display_item" },
+        .tbar_plugin_items = Key{ .section = "task_bar", .name = "plugin_display_item" },
+        .tbar_wnd_on_left = Key{ .section = "task_bar", .name = "task_bar_wnd_on_left" },
+        .tbar_wnd_snap = Key{ .section = "task_bar", .name = "task_bar_wnd_snap" },
+        .tbar_horizontal_arrange = Key{ .section = "task_bar", .name = "horizontal_arrange" },
+        .tbar_speed_short_mode = Key{ .section = "task_bar", .name = "task_bar_speed_short_mode" },
+        .tbar_item_space = Key{ .section = "task_bar", .name = "item_space" },
+        .tbar_offset_x = Key{ .section = "task_bar", .name = "window_offset_left" },
+        .tbar_offset_y = Key{ .section = "task_bar", .name = "window_offset_top" },
+        .tbar_left_space_win11 = Key{ .section = "task_bar", .name = "taskbar_left_space_win11" },
+        .tbar_right_space_win11 = Key{ .section = "task_bar", .name = "taskbar_right_space_win11" },
+        .tbar_avoid_widgets = Key{ .section = "task_bar", .name = "avoid_overlap_with_widgets" },
+        .tbar_double_click_action = Key{ .section = "task_bar", .name = "double_click_action" },
     };
 
     comptime {
@@ -215,6 +247,11 @@ pub const Settings = struct {
     pub fn normalize(s: *Settings) void {
         s.transparency = std.math.clamp(s.transparency, 20, 100);
         s.monitor_time_span = std.math.clamp(s.monitor_time_span, 200, 10_000);
+        s.tbar_item_space = @min(s.tbar_item_space, 32);
+        s.tbar_offset_x = std.math.clamp(s.tbar_offset_x, -500, 500);
+        s.tbar_offset_y = std.math.clamp(s.tbar_offset_y, -50, 50);
+        s.tbar_left_space_win11 = @min(s.tbar_left_space_win11, 2000);
+        s.tbar_right_space_win11 = @min(s.tbar_right_space_win11, 2000);
         // "All connections" used to sum duplicated filter rows; it now means
         // the same as automatic selection.
         if (s.select_all) {
@@ -291,6 +328,33 @@ test "old config.ini values are picked up" {
     try testing.expectEqualStrings("Realtek PCIe GbE Family Controller", s.connection_name.slice());
     // Clamped from 50.
     try testing.expectEqual(@as(u32, 200), s.monitor_time_span);
+}
+
+test "old taskbar window keys" {
+    var ini = try Ini.parse(testing.allocator,
+        \\[config]
+        \\show_task_bar_wnd = true
+        \\[task_bar]
+        \\tbar_display_item = 13
+        \\plugin_display_item = tm_test.count,other.item
+        \\task_bar_wnd_on_left = true
+        \\window_offset_left = -9000
+        \\window_offset_top = 3
+        \\taskbar_right_space_win11 = 300
+        \\double_click_action = 1
+    );
+    defer ini.deinit();
+    const s = Settings.load(&ini);
+    try testing.expect(s.show_taskbar_wnd);
+    try testing.expectEqual(@as(u32, 13), s.tbar_display_item);
+    try testing.expect(s.tbar_plugin_items.contains("other.item"));
+    try testing.expect(s.tbar_wnd_on_left);
+    try testing.expectEqual(@as(i16, -500), s.tbar_offset_x);
+    try testing.expectEqual(@as(i16, 3), s.tbar_offset_y);
+    try testing.expectEqual(@as(u16, 300), s.tbar_right_space_win11);
+    try testing.expectEqual(@as(u16, 160), s.tbar_left_space_win11);
+    try testing.expectEqual(DoubleClick.history, s.tbar_double_click_action);
+    try testing.expect(s.tbar_speed_short_mode);
 }
 
 test "bad values fall back to defaults" {

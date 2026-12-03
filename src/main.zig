@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const w = @import("win/w32.zig");
 const app_mod = @import("win/app.zig");
+const crash = @import("win/crash.zig");
 const L = w.L;
 
 pub const std_options: std.Options = .{
@@ -13,10 +14,16 @@ pub const std_options: std.Options = .{
     .enable_segfault_handler = false,
 };
 
+/// Panics are written to crash.log too (win/crash.zig).
+pub const panic = std.debug.FullPanic(crash.panic);
+
 pub fn main(init: std.process.Init) !u8 {
     // `--smoke-test <dir>`: self-test with config in <dir>, used by CI.
+    // `--crash-test <dir>`: crash on purpose, for the crash report test.
     var smoke_dir: ?[]u8 = null;
     defer if (smoke_dir) |d| init.gpa.free(d);
+    var crash_dir: ?[]u8 = null;
+    defer if (crash_dir) |d| init.gpa.free(d);
     {
         var it = try init.minimal.args.iterateAllocator(init.gpa);
         defer it.deinit();
@@ -25,6 +32,9 @@ pub fn main(init: std.process.Init) !u8 {
             if (std.mem.eql(u8, arg, "--smoke-test")) {
                 const d = it.next() orelse return 64;
                 smoke_dir = try init.gpa.dupe(u8, d);
+            } else if (std.mem.eql(u8, arg, "--crash-test")) {
+                const d = it.next() orelse return 64;
+                crash_dir = try init.gpa.dupe(u8, d);
             }
         }
     }
@@ -38,7 +48,14 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    if (smoke_dir) |d| return smokeTest(init.io, d);
+    if (crash_dir) |d| {
+        crash.install(d);
+        crash.crashOnPurpose();
+    }
+    if (smoke_dir) |d| {
+        crash.install(d);
+        return smokeTest(init.io, d);
+    }
 
     // One instance per user session: a second start shows the first one.
     const mutex = w.CreateMutexW(null, w.FALSE, L("Local\\TrafficMonitorZig.Instance"));
@@ -54,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const app = try app_mod.App.init(init.gpa, init.io, .{});
     defer app.deinit();
+    crash.install(app.dir_path);
     try app.createWindow();
 
     runLoop();

@@ -9,6 +9,11 @@
 //                   DataRequired().
 //   TM_CRASH_THROW  tm_test_crash_throw.dll: throws a C++ exception from
 //                   GetItemValueText() after a few frames.
+//   TM_CRASH_STACK  tm_test_crash_stack.dll and tm_test_crash_stack2.dll:
+//                   endless recursion in the second DataRequired(). Two of
+//                   them overflow the same thread's stack one after the
+//                   other, which only survives if the host re-arms the
+//                   stack guard page after the first.
 #include "../../include/PluginInterface.h"
 #include <stdio.h>
 #include <wchar.h>
@@ -17,8 +22,23 @@
 #define TM_PREFIX L"tm_crash_av"
 #elif defined(TM_CRASH_THROW)
 #define TM_PREFIX L"tm_crash_throw"
+#elif defined(TM_CRASH_STACK)
+#define TM_PREFIX L"tm_crash_stack"
 #else
 #define TM_PREFIX L"tm_test"
+#endif
+
+#if defined(TM_CRASH_STACK)
+#if defined(_MSC_VER)
+#pragma warning(disable : 4717) // recursive on all control paths: on purpose
+#endif
+// Recursion the compiler cannot turn into a loop: each frame keeps a
+// volatile buffer and uses it after the call returns.
+static int Deep(int n) {
+    volatile char frame[1024];
+    frame[0] = (char)n;
+    return Deep(n + 1) + frame[0];
+}
 #endif
 
 static ITrafficMonitor* g_app = nullptr;
@@ -98,6 +118,8 @@ public:
         ++g_samples;
 #if defined(TM_CRASH_AV)
         if (g_samples == 2) *(volatile int*)nullptr = 1;
+#elif defined(TM_CRASH_STACK)
+        if (g_samples == 2) g_samples += Deep(0);
 #endif
         swprintf(g_count, 32, L"%d", g_samples);
         if (g_app != nullptr) {

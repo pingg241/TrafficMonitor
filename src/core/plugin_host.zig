@@ -206,6 +206,9 @@ pub const Manager = struct {
     /// Runs one call into plugin `pi` under the guard. On a fault the plugin
     /// is switched off for good and null is returned.
     fn guarded(m: *Manager, pi: usize, comptime what: []const u8, comptime R: type, context: anytype, comptime f: fn (@TypeOf(context)) R) ?R {
+        // A plugin that crashed may have left its own state broken: none
+        // of its code runs again, whichever path asks.
+        if (m.plugins.items[pi].state == .faulted) return null;
         return guard.call(R, context, f) catch {
             const p = &m.plugins.items[pi];
             p.state = .faulted;
@@ -515,6 +518,12 @@ const FakePlugin = struct {
 
 /// A function table with every slot filled; slots a plugin of `version`
 /// would not have point to `badSlot`.
+fn allBad(comptime VT: type) VT {
+    var vt: VT = undefined;
+    inline for (@typeInfo(VT).@"struct".field_names) |f| @field(vt, f) = @ptrCast(&badSlot);
+    return vt;
+}
+
 fn pluginTable(comptime version: i32) abi.Plugin.VTable {
     var vt: abi.Plugin.VTable = undefined;
     const n = abi.pluginSlots(version);
@@ -642,4 +651,44 @@ test "bad versions, missing instances and endless item lists" {
     m.sample(&.{});
     try testing.expectEqual(@as(u32, 0), zero.data_required);
     try testing.expectEqual(@as(u32, 1), endless.data_required);
+}
+
+test "a plugin that crashed is never called again" {
+    const vt = comptime pluginTable(8);
+    const ivt = comptime itemTable(8);
+    var items = [_]FakeItem{.{ .base = .{ .vtable = &ivt }, .id = W("a"), .text = W("1") }};
+    var fake: FakePlugin = .{ .base = .{ .vtable = &vt }, .version = 8, .items = &items };
+    var m: Manager = try .init(testing.allocator, &test_host, W("C:\\cfg\\"));
+    defer m.deinit();
+    try m.add("Fake.dll", @ptrFromInt(0x1000), &fake.base);
+    try testing.expect(Manager.unloadable(&m.plugins.items[0]));
+
+    // As if the guard had caught a fault: from now on every slot of the
+    // plugin and its items counts as a bad call.
+    m.plugins.items[0].state = .faulted;
+    const bad_vt = comptime allBad(abi.Plugin.VTable);
+    const bad_ivt = comptime allBad(abi.Item.VTable);
+    fake.base.vtable = &bad_vt;
+    items[0].base.vtable = &bad_ivt;
+    bad_calls = 0;
+
+    const ref: ItemRef = .{ .plugin = 0, .item = 0 };
+    var buf: [16]u16 = undefined;
+    m.extended(.label_text_color, W("1"));
+    m.sample(&.{});
+    try testing.expect(m.text(ref, .value, &buf) == null);
+    try testing.expect(m.tooltip(0, &buf) == null);
+    try testing.expect(m.showOptions(0, null) == null);
+    try testing.expectEqual(@as(usize, 0), m.commandCount(0));
+    try testing.expect(m.commandName(0, 0, &buf) == null);
+    try testing.expect(!m.commandChecked(0, 0));
+    m.runCommand(0, 0, null);
+    try testing.expect(!m.mouse(ref, .left_click, 0, 0, null, 0));
+    var drawer: abi.Drawer = undefined;
+    try testing.expect(!m.drawEx(ref, &drawer, 0, 0, 1, 1, true));
+    m.drawLegacy(ref, @ptrFromInt(0x2000), 0, 0, 1, 1, true);
+    try testing.expect(!m.itemActive(ref));
+    try testing.expectEqual(@as(u32, 0), bad_calls);
+    // Nor is its DLL unloaded (that would run its DllMain).
+    try testing.expect(!Manager.unloadable(&m.plugins.items[0]));
 }

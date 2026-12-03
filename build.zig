@@ -20,6 +20,7 @@ const core_test_files = [_][]const u8{
     "src/core/plugin_abi.zig",
     "src/core/guard.zig",
     "src/core/plugin_host.zig",
+    "src/core/taskbar_layout.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and
@@ -71,6 +72,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "tm_test", .src = "tests/plugins/test_plugin.cpp", .define = null },
             .{ .name = "tm_test_crash_av", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_AV" },
             .{ .name = "tm_test_crash_throw", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_THROW" },
+            .{ .name = "tm_test_crash_stack", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_STACK" },
+            .{ .name = "tm_test_crash_stack2", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_STACK" },
             .{ .name = "tm_test_v1", .src = "tests/plugins/test_plugin_v1.c", .define = null },
         };
         for (variants) |v| {

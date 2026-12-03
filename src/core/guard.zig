@@ -41,9 +41,56 @@ pub fn call(comptime R: type, context: anytype, comptime f: fn (@TypeOf(context)
     const code = tm_guarded_call(Frame.thunk, &fr);
     if (code != 0) {
         last_code = code;
+        // The overflow used up the stack's guard page; without a new one
+        // the next overflow on this thread would end the process.
+        if (code == stack_overflow) _ = rearmStackGuard();
         return error.Fault;
     }
     return fr.r;
+}
+
+pub const stack_overflow: u32 = 0xC00000FD;
+
+const MemoryInfo = extern struct {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type: u32,
+};
+const MEM_COMMIT = 0x1000;
+const PAGE_READWRITE = 0x04;
+const PAGE_GUARD = 0x100;
+const page_size = 4096;
+
+extern "kernel32" fn VirtualQuery(addr: usize, info: *MemoryInfo, len: usize) callconv(.winapi) usize;
+extern "kernel32" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *u32) callconv(.winapi) i32;
+
+/// What the CRT's `_resetstkoflw` does: puts PAGE_GUARD back on the
+/// lowest committed page of this thread's stack. Called once the stack has
+/// unwound, so the current frame is far above that page.
+fn rearmStackGuard() bool {
+    var probe: u8 = 0;
+    const sp = @intFromPtr(&probe);
+    var mi: MemoryInfo = undefined;
+    if (VirtualQuery(sp, &mi, @sizeOf(MemoryInfo)) == 0) return false;
+    var p = mi.allocation_base;
+    while (p < sp) {
+        if (VirtualQuery(p, &mi, @sizeOf(MemoryInfo)) == 0) return false;
+        if (mi.state == MEM_COMMIT) break;
+        p = mi.base + mi.region_size;
+    }
+    if (mi.state != MEM_COMMIT) return false;
+    if (mi.protect & PAGE_GUARD != 0) return true;
+    // Not with the current frame right above it.
+    if (mi.base + page_size * 4 > sp) return false;
+    var old: u32 = 0;
+    const ok = VirtualProtect(mi.base, page_size, PAGE_READWRITE | PAGE_GUARD, &old) != 0;
+    std.log.scoped(.guard).info("stack guard page re-armed: {}", .{ok});
+    return ok;
 }
 
 /// A readable name for common exception codes.
@@ -68,3 +115,7 @@ test "a call that does not fault returns its value" {
     }.f);
     try std.testing.expectEqual(21, r);
 }
+
+// Faults themselves are tested by the app's self-test (smoke.zig) with the
+// self-test plugins: the test runner keeps Zig's own handler on, which
+// would see a fault before the guard does.

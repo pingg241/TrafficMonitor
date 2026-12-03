@@ -549,6 +549,113 @@ pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL)
 
 // --- GDI+ flat API ----------------------------------------------------------------
 
+
+// --- Taskbar window ----------------------------------------------------------
+
+pub const WS_CHILD: u32 = 0x40000000;
+pub const WS_VISIBLE: u32 = 0x10000000;
+pub const WS_CLIPSIBLINGS: u32 = 0x04000000;
+pub const GWL_STYLE: i32 = -16;
+pub const HWND_TOP: ?HWND = null;
+pub const LOGPIXELSX: i32 = 88;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const PROCESS_TERMINATE: u32 = 0x0001;
+pub const SYNCHRONIZE: u32 = 0x00100000;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WM_RBUTTONDOWN = 0x0204;
+
+pub const OSVERSIONINFOW = extern struct {
+    dwOSVersionInfoSize: u32 = @sizeOf(OSVERSIONINFOW),
+    dwMajorVersion: u32 = 0,
+    dwMinorVersion: u32 = 0,
+    dwBuildNumber: u32 = 0,
+    dwPlatformId: u32 = 0,
+    szCSDVersion: [128]u16 = @splat(0),
+};
+
+pub const STARTUPINFOW = extern struct {
+    cb: u32 = @sizeOf(STARTUPINFOW),
+    lpReserved: ?LPCWSTR = null,
+    lpDesktop: ?LPCWSTR = null,
+    lpTitle: ?LPCWSTR = null,
+    dwX: u32 = 0,
+    dwY: u32 = 0,
+    dwXSize: u32 = 0,
+    dwYSize: u32 = 0,
+    dwXCountChars: u32 = 0,
+    dwYCountChars: u32 = 0,
+    dwFillAttribute: u32 = 0,
+    dwFlags: u32 = 0,
+    wShowWindow: u16 = 0,
+    cbReserved2: u16 = 0,
+    lpReserved2: ?*anyopaque = null,
+    hStdInput: ?HANDLE = null,
+    hStdOutput: ?HANDLE = null,
+    hStdError: ?HANDLE = null,
+};
+
+pub const PROCESS_INFORMATION = extern struct {
+    hProcess: ?HANDLE = null,
+    hThread: ?HANDLE = null,
+    dwProcessId: u32 = 0,
+    dwThreadId: u32 = 0,
+};
+
+pub extern "user32" fn SetParent(child: HWND, parent: ?HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetParent(hwnd: HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn FindWindowExW(parent: ?HWND, after: ?HWND, class: ?LPCWSTR, title: ?LPCWSTR) callconv(.winapi) ?HWND;
+pub extern "user32" fn IsWindow(hwnd: ?HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn GetWindowThreadProcessId(hwnd: HWND, pid: ?*u32) callconv(.winapi) u32;
+pub extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
+pub extern "user32" fn MoveWindow(hwnd: HWND, x: i32, y: i32, cx: i32, cy: i32, repaint: BOOL) callconv(.winapi) BOOL;
+pub extern "ntdll" fn RtlGetVersion(info: *OSVERSIONINFOW) callconv(.winapi) i32;
+pub extern "kernel32" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn TerminateProcess(h: HANDLE, code: u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+pub extern "kernel32" fn CreateProcessW(app: ?LPCWSTR, cmd: ?[*:0]u16, pattrs: ?*anyopaque, tattrs: ?*anyopaque, inherit: BOOL, flags: u32, env: ?*anyopaque, dir: ?LPCWSTR, si: *STARTUPINFOW, pi: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
+
+
+// --- Crash reports -----------------------------------------------------------
+
+pub const EXCEPTION_RECORD = extern struct {
+    ExceptionCode: u32,
+    ExceptionFlags: u32,
+    ExceptionRecord: ?*EXCEPTION_RECORD,
+    ExceptionAddress: ?*anyopaque,
+    NumberParameters: u32,
+    ExceptionInformation: [15]usize,
+};
+pub const EXCEPTION_POINTERS = extern struct {
+    ExceptionRecord: *EXCEPTION_RECORD,
+    ContextRecord: *anyopaque,
+};
+pub const MINIDUMP_EXCEPTION_INFORMATION = extern struct {
+    ThreadId: u32 align(4),
+    ExceptionPointers: *EXCEPTION_POINTERS align(4),
+    ClientPointers: BOOL align(4),
+};
+pub const TopLevelFilter = *const fn (*EXCEPTION_POINTERS) callconv(.winapi) i32;
+pub const MiniDumpWriteDumpFn = *const fn (process: HANDLE, pid: u32, file: HANDLE, kind: u32, exc: ?*const MINIDUMP_EXCEPTION_INFORMATION, user: ?*anyopaque, cb: ?*anyopaque) callconv(.winapi) BOOL;
+pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+pub const MiniDumpWithThreadInfo: u32 = 0x1000;
+pub const MiniDumpWithIndirectlyReferencedMemory: u32 = 0x40;
+pub const GENERIC_WRITE: u32 = 0x40000000;
+pub const FILE_APPEND_DATA: u32 = 0x0004;
+pub const FILE_SHARE_READ: u32 = 0x1;
+pub const CREATE_ALWAYS: u32 = 2;
+pub const OPEN_ALWAYS: u32 = 4;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+
+pub extern "kernel32" fn SetUnhandledExceptionFilter(f: ?TopLevelFilter) callconv(.winapi) ?TopLevelFilter;
+pub extern "kernel32" fn CreateFileW(name: LPCWSTR, access: u32, share: u32, sa: ?*anyopaque, disposition: u32, flags: u32, template: ?HANDLE) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetModuleHandleExW(flags: u32, name: ?*const anyopaque, module: *?HINSTANCE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+
 pub const gdip = struct {
     pub const Status = i32;
     pub const Ok: Status = 0;
@@ -596,6 +703,7 @@ pub const gdip = struct {
     pub extern "gdiplus" fn GdipGetImageGraphicsContext(image: *Image, g: *?*Graphics) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipDisposeImage(image: *Image) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipDeleteGraphics(g: *Graphics) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipCreateFromHDC(dc: HDC, g: *?*Graphics) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipSetSmoothingMode(g: *Graphics, mode: i32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipSetTextRenderingHint(g: *Graphics, mode: i32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipSetPixelOffsetMode(g: *Graphics, mode: i32) callconv(.winapi) Status;
@@ -651,6 +759,12 @@ test "struct layouts match the SDK" {
     // The comptime block above does the real checking; this test makes
     // sure it is compiled for the test target.
     try std.testing.expectEqual(@as(usize, 1352), @sizeOf(MIB_IF_ROW2));
+    try std.testing.expectEqual(@as(usize, 276), @sizeOf(OSVERSIONINFOW));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(STARTUPINFOW));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PROCESS_INFORMATION));
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(EXCEPTION_RECORD));
+    // MINIDUMP_EXCEPTION_INFORMATION is declared with pack(4) in dbghelp.h.
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(MINIDUMP_EXCEPTION_INFORMATION));
     try std.testing.expectEqual(@as(u16, 0xFFFF), loword(@as(isize, -1)));
     try std.testing.expectEqual(@as(i32, -5), xParam(@as(LPARAM, 0x0000FFFB)));
     try std.testing.expectEqual(@as(usize, 0xFFFFFFFF80000001), @intFromPtr(HKEY_CURRENT_USER));

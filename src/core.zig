@@ -16,3 +16,4 @@ pub const calendar = @import("core/calendar.zig");
 pub const plugin_abi = @import("core/plugin_abi.zig");
 pub const guard = @import("core/guard.zig");
 pub const plugin_host = @import("core/plugin_host.zig");
+pub const taskbar_layout = @import("core/taskbar_layout.zig");

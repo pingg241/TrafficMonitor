@@ -12,6 +12,7 @@ const render = @import("render.zig");
 const smoke_mod = @import("smoke.zig");
 const history_window = @import("history_window.zig");
 const plugins_mod = @import("plugins.zig");
+const taskbar_mod = @import("taskbar.zig");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -61,6 +62,9 @@ const Cmd = enum(u16) {
     open_dir,
     open_plugin_dir,
     exit,
+    taskbar_show,
+    taskbar_on_left,
+    taskbar_one_row,
     _,
 
     const opacity_base = 200;
@@ -71,6 +75,10 @@ const Cmd = enum(u16) {
     const plugin_about_base = 5200;
     const plugin_toggle_base = 5300;
     const max_plugins = 64;
+    // Taskbar window items: built-ins, then plugin items (flat index).
+    const taskbar_builtin_base = 5400;
+    const taskbar_plugin_base = 5500;
+    const taskbar_plugin_max = 400;
     const opacity_steps = [_]u8{ 100, 90, 80, 70, 60, 50 };
     const conn_base = 1000;
 };
@@ -131,6 +139,7 @@ pub const App = struct {
     /// when it closes.
     history_win: ?*history_window.HistoryWindow = null,
     plugins: ?*plugins_mod.Plugins = null,
+    taskbar: ?*taskbar_mod.Taskbar = null,
     /// Plugin rows the window is sized for.
     plugin_rows: usize = 0,
 
@@ -190,6 +199,8 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         const gpa = app.gpa;
+        if (app.taskbar) |tb| tb.destroy();
+        app.taskbar = null;
         if (app.plugins) |p| p.destroy();
         app.sampler.deinit(gpa);
         app.model.deinit(gpa);
@@ -249,6 +260,7 @@ pub const App = struct {
         app.placeInitially();
         app.applyStyles();
         app.sample();
+        app.updateTaskbar();
         app.addTray();
         _ = w.SetTimer(hwnd, @backingInt(Timer.sample), app.settings.monitor_time_span, null);
         _ = w.SetTimer(hwnd, @backingInt(Timer.housekeeping), 2000, null);
@@ -344,6 +356,35 @@ pub const App = struct {
         app.accent = platform.accentColor();
         if (app.history_win) |hw| hw.applyTheme();
         if (app.plugins) |p| p.accent = app.accent;
+        // Taskbar colours or alignment may have changed.
+        if (app.taskbar) |tb| tb.settingsChanged();
+    }
+
+    // --- Taskbar window ------------------------------------------------------------
+
+    /// Creates or removes the taskbar window to match the settings.
+    pub fn updateTaskbar(app: *App) void {
+        if (app.settings.show_taskbar_wnd and app.taskbar == null) {
+            app.taskbar = taskbar_mod.Taskbar.create(app) catch |e| blk: {
+                log.warn("taskbar window unavailable: {t}", .{e});
+                break :blk null;
+            };
+        } else if (!app.settings.show_taskbar_wnd) {
+            if (app.taskbar) |tb| tb.destroy();
+            app.taskbar = null;
+        }
+    }
+
+    /// After explorer restarted, or when the window was lost.
+    pub fn recreateTaskbar(app: *App) void {
+        if (app.taskbar) |tb| tb.destroy();
+        app.taskbar = null;
+        app.updateTaskbar();
+    }
+
+    fn taskbarChanged(app: *App) void {
+        app.saveSettings();
+        if (app.taskbar) |tb| tb.settingsChanged();
     }
 
     // --- Plugins -----------------------------------------------------------------
@@ -445,11 +486,14 @@ pub const App = struct {
         app.updatePluginValues();
         if (app.plugins) |p| p.sample();
         app.redraw();
+        if (app.taskbar) |tb| {
+            if (!tb.tick()) app.recreateTaskbar();
+        }
         app.updateTrayTip();
         if (app.history_win) |hw| hw.refresh();
     }
 
-    fn unitOptions(app: *const App) units.Options {
+    pub fn unitOptions(app: *const App) units.Options {
         const s = app.settings;
         return .{
             .unit = s.speed_unit,
@@ -685,7 +729,11 @@ pub const App = struct {
 
     fn onDoubleClick(app: *App) void {
         if (app.pluginMouse(.double_click)) return;
-        switch (app.settings.double_click_action) {
+        app.runDoubleClick(app.settings.double_click_action);
+    }
+
+    pub fn runDoubleClick(app: *App, action: core.settings.DoubleClick) void {
+        switch (action) {
             .connection_info => app.showConnectionInfo(),
             .history => app.showHistory(),
             .toggle_details => app.toggle(&app.settings.show_details),
@@ -702,7 +750,7 @@ pub const App = struct {
 
     // --- Menu -------------------------------------------------------------------
 
-    fn showMenu(app: *App) void {
+    pub fn showMenu(app: *App) void {
         const hwnd = app.hwnd.?;
         const menu = w.CreatePopupMenu() orelse return;
         defer _ = w.DestroyMenu(menu);
@@ -771,6 +819,7 @@ pub const App = struct {
         }
         _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(theme_menu), t(app, .menu_theme));
         if (app.pluginMenu()) |pm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(pm), t(app, .menu_plugins));
+        if (app.taskbarMenu()) |tm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(tm), t(app, .menu_taskbar));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
 
         _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @backingInt(Cmd.always_on_top), t(app, .menu_always_on_top));
@@ -799,6 +848,63 @@ pub const App = struct {
 
     fn check(on: bool) u32 {
         return if (on) w.MF_CHECKED else 0;
+    }
+
+    /// The taskbar window submenu: shown or not, which items, where.
+    pub fn taskbarMenu(app: *App) ?w.HMENU {
+        const st = &app.settings;
+        const menu = w.CreatePopupMenu() orelse return null;
+        const lang = app.lang;
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_taskbar_wnd), @backingInt(Cmd.taskbar_show), i18n.get(lang, .menu_taskbar_show));
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+        const names = [_]i18n.Id{ .item_up, .item_down, .item_total, .item_cpu, .item_memory, .item_today };
+        for (core.taskbar_layout.Builtin.order, names, 0..) |b, name, i| {
+            _ = w.AppendMenuW(menu, w.MF_STRING | check(st.tbar_display_item & b.bit() != 0), Cmd.taskbar_builtin_base + i, i18n.get(lang, name));
+        }
+        if (app.plugins) |p| {
+            var index: usize = 0;
+            var any = false;
+            for (p.mgr.plugins.items) |*pl| {
+                for (pl.items.items) |it| {
+                    defer index += 1;
+                    if (!pl.active() or index >= Cmd.taskbar_plugin_max) continue;
+                    if (!any) _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+                    any = true;
+                    var wb: [200]u16 = undefined;
+                    _ = w.AppendMenuW(menu, w.MF_STRING | check(st.tbar_plugin_items.contains(it.id)), Cmd.taskbar_plugin_base + index, utf16z(&wb, it.name));
+                }
+            }
+        }
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.tbar_wnd_on_left), @backingInt(Cmd.taskbar_on_left), i18n.get(lang, .menu_taskbar_on_left));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.tbar_horizontal_arrange), @backingInt(Cmd.taskbar_one_row), i18n.get(lang, .menu_taskbar_one_row));
+        return menu;
+    }
+
+    /// Returns true if `id` was a taskbar item command.
+    fn runTaskbarItemCommand(app: *App, id: u16) bool {
+        const st = &app.settings;
+        const order = core.taskbar_layout.Builtin.order;
+        if (id >= Cmd.taskbar_builtin_base and id < Cmd.taskbar_builtin_base + order.len) {
+            st.tbar_display_item ^= order[id - Cmd.taskbar_builtin_base].bit();
+            app.taskbarChanged();
+            return true;
+        }
+        if (id >= Cmd.taskbar_plugin_base and id < Cmd.taskbar_plugin_base + Cmd.taskbar_plugin_max) {
+            const p = app.plugins orelse return true;
+            var index: usize = id - Cmd.taskbar_plugin_base;
+            for (p.mgr.plugins.items) |pl| {
+                if (index < pl.items.items.len) {
+                    const item_id = pl.items.items[index].id;
+                    _ = st.tbar_plugin_items.setContained(item_id, !st.tbar_plugin_items.contains(item_id));
+                    app.taskbarChanged();
+                    return true;
+                }
+                index -= pl.items.items.len;
+            }
+            return true;
+        }
+        return false;
     }
 
     /// The Plugins submenu: per plugin, its items (shown or not), its own
@@ -957,6 +1063,7 @@ pub const App = struct {
             return app.settingsChanged();
         }
         if (app.runPluginCommand(id)) return;
+        if (app.runTaskbarItemCommand(id)) return;
         if (id >= Cmd.opacity_base and id - Cmd.opacity_base < Cmd.opacity_steps.len) {
             st.transparency = Cmd.opacity_steps[id - Cmd.opacity_base];
             return app.settingsChanged();
@@ -1043,6 +1150,19 @@ pub const App = struct {
                 _ = w.ShellExecuteW(null, L("open"), p.dir, null, null, w.SW_SHOWNORMAL);
             },
             .exit => _ = w.DestroyWindow(app.hwnd.?),
+            .taskbar_show => {
+                st.show_taskbar_wnd = !st.show_taskbar_wnd;
+                app.updateTaskbar();
+                app.saveSettings();
+            },
+            .taskbar_on_left => {
+                st.tbar_wnd_on_left = !st.tbar_wnd_on_left;
+                app.taskbarChanged();
+            },
+            .taskbar_one_row => {
+                st.tbar_horizontal_arrange = !st.tbar_horizontal_arrange;
+                app.taskbarChanged();
+            },
             _ => {},
         }
     }
@@ -1052,6 +1172,7 @@ pub const App = struct {
         if (app.plugins) |p| p.sendSettings();
         app.saveSettings();
         app.redraw();
+        if (app.taskbar) |tb| tb.settingsChanged();
         app.updateTrayTip();
     }
 
@@ -1235,6 +1356,8 @@ pub const App = struct {
         if (app.menu_owner) |o| _ = w.DestroyWindow(o);
         app.menu_owner = null;
         inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @backingInt(@field(Timer, name)));
+        if (app.taskbar) |tb| tb.destroy();
+        app.taskbar = null;
         app.removeTray();
         app.saveSettings();
         app.saveHistory();
@@ -1300,6 +1423,7 @@ pub const App = struct {
                     // Explorer restarted: the icon has to be added again.
                     app.tray_added = false;
                     app.addTray();
+                    if (app.settings.show_taskbar_wnd) app.recreateTaskbar();
                     return 0;
                 }
                 return null;

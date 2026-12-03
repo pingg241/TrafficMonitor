@@ -131,14 +131,44 @@ pub const Frame = struct {
     custom: ?CustomDraw = null,
 };
 
+/// One item of the taskbar window, in pixels of the window.
+pub const TaskbarCell = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    kind: enum { up, down, text, custom },
+    label: []const u8 = "",
+    value: []const u8 = "",
+};
+
+pub const TaskbarFrame = struct {
+    cells: []const TaskbarCell,
+    /// Colours for a dark or light taskbar.
+    dark: bool,
+    /// A floating window away from the taskbar draws its own background.
+    panel: bool = false,
+    palette: Palette,
+    /// Called with the cell's index for `.custom` cells.
+    custom: ?CustomDraw = null,
+};
+
 pub const Error = error{GdiFailed};
 
 fn check(s: g.Status) Error!void {
     if (s != g.Ok) return error.GdiFailed;
 }
 
+/// Font sizes in DIP.
+pub const Sizes = struct {
+    value: f32 = Layout.value_size,
+    label: f32 = Layout.label_size,
+    value_bold: bool = true,
+};
+
 pub const Renderer = struct {
     token: usize = 0,
+    sizes: Sizes = .{},
     /// A GDI font like the label font, selected into `dc` for plugins that
     /// draw text with GDI.
     gdi_font: ?w.HGDIOBJ = null,
@@ -158,7 +188,11 @@ pub const Renderer = struct {
     height: i32 = 0,
 
     pub fn init(font_name: [:0]const u16, scale: f32) Error!Renderer {
-        var r: Renderer = .{ .font_name = font_name };
+        return initSized(font_name, scale, .{});
+    }
+
+    pub fn initSized(font_name: [:0]const u16, scale: f32, sizes: Sizes) Error!Renderer {
+        var r: Renderer = .{ .font_name = font_name, .sizes = sizes };
         errdefer r.deinit();
         try check(g.GdiplusStartup(&r.token, &.{}, null));
         if (g.GdipCreateFontFamilyFromName(font_name, null, &r.family) != g.Ok) {
@@ -191,10 +225,11 @@ pub const Renderer = struct {
         r.value_font = null;
         r.label_font = null;
         r.scale = scale;
-        try check(g.GdipCreateFont(r.family.?, Layout.value_size * scale, g.FontStyleBold, g.UnitPixel, &r.value_font));
-        try check(g.GdipCreateFont(r.family.?, Layout.label_size * scale, g.FontStyleRegular, g.UnitPixel, &r.label_font));
+        const style = if (r.sizes.value_bold) g.FontStyleBold else g.FontStyleRegular;
+        try check(g.GdipCreateFont(r.family.?, r.sizes.value * scale, style, g.UnitPixel, &r.value_font));
+        try check(g.GdipCreateFont(r.family.?, r.sizes.label * scale, g.FontStyleRegular, g.UnitPixel, &r.label_font));
         if (r.gdi_font) |f| _ = w.DeleteObject(f);
-        const px_h: i32 = @intFromFloat(@round(Layout.label_size * scale));
+        const px_h: i32 = @intFromFloat(@round(r.sizes.label * scale));
         r.gdi_font = w.CreateFontW(-px_h, 0, 0, 0, w.FW_NORMAL, 0, 0, 0, w.DEFAULT_CHARSET, 0, 0, w.CLEARTYPE_QUALITY, 0, r.font_name);
     }
 
@@ -251,6 +286,51 @@ pub const Renderer = struct {
 
         if (f.collapsed != .none) return ctx.drawStrip(f);
         try ctx.drawPanel(f);
+    }
+
+    pub const FontKind = enum { value, label };
+
+    /// Width in pixels of `utf8` in one of the fonts, rounded up.
+    pub fn measure(r: *Renderer, utf8: []const u8, kind: FontKind) i32 {
+        const dc = w.CreateCompatibleDC(null) orelse return 0;
+        defer _ = w.DeleteDC(dc);
+        var gr: ?*g.Graphics = null;
+        if (g.GdipCreateFromHDC(dc, &gr) != g.Ok) return 0;
+        defer _ = g.GdipDeleteGraphics(gr.?);
+        _ = g.GdipSetTextRenderingHint(gr.?, g.TextRenderingHintAntiAliasGridFit);
+        var buf: [128]u16 = undefined;
+        const n = toUtf16(utf8, &buf) orelse return 0;
+        const font = if (kind == .value) r.value_font.? else r.label_font.?;
+        const layout: g.RectF = .{ .x = 0, .y = 0, .w = 10000, .h = 1000 };
+        var box: g.RectF = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        if (g.GdipMeasureString(gr.?, &buf, @intCast(n), font, &layout, r.left.?, &box, null, null) != g.Ok) return 0;
+        return @intFromFloat(@ceil(box.w));
+    }
+
+    /// Draws the taskbar window's items into the off-screen surface.
+    pub fn drawTaskbar(r: *Renderer, width: i32, height: i32, f: *const TaskbarFrame) Error!void {
+        try r.ensureSurface(width, height);
+        var bitmap: ?*g.Bitmap = null;
+        try check(g.GdipCreateBitmapFromScan0(width, height, width * 4, g.PixelFormat32bppPARGB, r.bits, &bitmap));
+        defer _ = g.GdipDisposeImage(@ptrCast(bitmap.?));
+        var gr: ?*g.Graphics = null;
+        try check(g.GdipGetImageGraphicsContext(@ptrCast(bitmap.?), &gr));
+        defer _ = g.GdipDeleteGraphics(gr.?);
+        const ctx: Ctx = .{ .g = gr.?, .r = r, .w = @floatFromInt(width), .h = @floatFromInt(height) };
+        _ = g.GdipSetSmoothingMode(ctx.g, g.SmoothingModeAntiAlias);
+        _ = g.GdipSetPixelOffsetMode(ctx.g, g.PixelOffsetModeHalf);
+        _ = g.GdipSetTextRenderingHint(ctx.g, g.TextRenderingHintAntiAliasGridFit);
+        try ctx.drawTaskbar(f);
+    }
+
+    /// Shows the last drawn surface without moving the window (which is
+    /// placed separately, also when it is a child window).
+    pub fn presentInPlace(r: *Renderer, hwnd: w.HWND) bool {
+        if (r.dc == null) return false;
+        const size: w.SIZE = .{ .cx = r.width, .cy = r.height };
+        const src: w.POINT = .{};
+        const blend: w.BLENDFUNCTION = .{ .SourceConstantAlpha = 255 };
+        return w.UpdateLayeredWindow(hwnd, null, null, &size, r.dc, &src, 0, &blend, w.ULW_ALPHA) != 0;
     }
 
     /// Shows the last drawn surface at `pos` with the given opacity.
@@ -395,6 +475,67 @@ const Ctx = struct {
         }
     }
 
+    fn drawTaskbar(c: Ctx, f: *const TaskbarFrame) Error!void {
+        const pal = f.palette;
+        if (f.panel) {
+            const panel = try roundedPath(0.5, 0.5, c.w - 1, c.h - 1, c.s(6));
+            defer _ = g.GdipDeletePath(panel);
+            c.fill(panel, pal.bg);
+        } else {
+            // Nearly invisible, but it makes the whole window take clicks
+            // (fully transparent pixels of a layered window do not).
+            try check(g.GdipGraphicsClear(c.g, 0x01000000));
+        }
+        // The taskbar's own colours, not the app theme.
+        const text_c: u32 = if (f.dark) 0xFFFFFFFF else 0xFF1A1A1A;
+        const dim_c: u32 = if (f.dark) 0xFFC5C5C5 else 0xFF5C5C5C;
+        const up_c: u32 = if (f.dark) 0xFFFFB648 else 0xFFC25E00;
+        const down_c: u32 = if (f.dark) 0xFF63CCFF else 0xFF0067B8;
+        for (f.cells, 0..) |cell, i| {
+            const x: f32 = @floatFromInt(cell.x);
+            const y: f32 = @floatFromInt(cell.y);
+            const cw: f32 = @floatFromInt(cell.w);
+            const ch: f32 = @floatFromInt(cell.h);
+            switch (cell.kind) {
+                .up, .down => {
+                    const is_up = cell.kind == .up;
+                    c.drawArrow(x, y, ch, is_up, if (is_up) up_c else down_c);
+                    c.text(cell.value, c.r.value_font.?, c.r.right.?, x, y, cw, ch, text_c);
+                },
+                .text => {
+                    c.text(cell.label, c.r.label_font.?, c.r.left.?, x, y, cw, ch, dim_c);
+                    c.text(cell.value, c.r.value_font.?, c.r.right.?, x, y, cw, ch, text_c);
+                },
+                .custom => if (f.custom) |cd| {
+                    var p = pal;
+                    p.text = text_c;
+                    p.dim = dim_c;
+                    // Old plugins draw with GDI on an opaque background.
+                    p.bg = if (f.panel) pal.bg else if (f.dark) 0xFF1C1C1C else 0xFFEEEEEE;
+                    const t: Target = .{
+                        .graphics = c.g,
+                        .dc = c.r.dc.?,
+                        .bits = @ptrCast(@alignCast(c.r.bits.?)),
+                        .stride = @intCast(c.r.width),
+                        .rows = @intCast(c.r.height),
+                        .x = cell.x,
+                        .y = cell.y,
+                        .w = cell.w,
+                        .h = cell.h,
+                        .palette = p,
+                        .dark = f.dark,
+                        .scale = c.r.scale,
+                        .font = c.r.label_font.?,
+                        .gdi_font = c.r.gdi_font,
+                    };
+                    _ = g.GdipResetClip(c.g);
+                    cd.draw(cd.ctx, i, &t);
+                    _ = g.GdipResetClip(c.g);
+                },
+            }
+        }
+    }
+
     /// A small label + value with a thin usage bar underneath.
     fn meter(c: Ctx, x: f32, y: f32, width: f32, h: f32, label: []const u8, value: []const u8, frac: f32, pal: Palette) void {
         const text_h = h - c.s(4);
@@ -432,11 +573,7 @@ const Ctx = struct {
 
     fn text(c: Ctx, utf8: []const u8, font: *g.Font, fmt: *g.StringFormat, x: f32, y: f32, width: f32, h: f32, color: u32) void {
         var buf: [128]u16 = undefined;
-        // A UTF-16 string never has more units than its UTF-8 form has
-        // bytes; longer text is cut at a character boundary.
-        var len = @min(utf8.len, buf.len);
-        while (len < utf8.len and len > 0 and (utf8[len] & 0xC0) == 0x80) len -= 1;
-        const n = std.unicode.wtf8ToWtf16Le(&buf, utf8[0..len]) catch return;
+        const n = toUtf16(utf8, &buf) orelse return;
         var b: ?*g.Brush = null;
         if (g.GdipCreateSolidFill(color, &b) != g.Ok) return;
         defer _ = g.GdipDeleteBrush(b.?);
@@ -477,3 +614,11 @@ const Ctx = struct {
         }
     }
 };
+
+/// `utf8` as UTF-16 in `buf`, cut at a character boundary if too long.
+fn toUtf16(utf8: []const u8, buf: []u16) ?usize {
+    // A UTF-16 string never has more units than its UTF-8 form has bytes.
+    var len = @min(utf8.len, buf.len);
+    while (len < utf8.len and len > 0 and (utf8[len] & 0xC0) == 0x80) len -= 1;
+    return std.unicode.wtf8ToWtf16Le(buf, utf8[0..len]) catch null;
+}

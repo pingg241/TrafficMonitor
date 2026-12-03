@@ -21,6 +21,12 @@ pub const Smoke = struct {
     failures: u32 = 0,
     checks: u32 = 0,
     docked_target: ?snap.Rect = null,
+    // Taskbar window.
+    tb_list_full: ?snap.Rect = null,
+    tb_list: ?w.HWND = null,
+    old_shell: ?w.HWND = null,
+    restart_wait: u8 = 0,
+    explorer_launched: bool = false,
 
     fn check(s: *Smoke, ok: bool, comptime what: []const u8, args: anytype) void {
         s.checks += 1;
@@ -82,6 +88,13 @@ pub const Smoke = struct {
         if (mgr.byFileName("tm_test_crash_throw.dll")) |pl| {
             s.check(pl.state == .faulted, "plugin throwing a C++ exception switched off ({t} in {s}, 0x{X:0>8})", .{ pl.state, pl.fault_in, pl.fault_code });
         }
+        // Two plugins overflow the stack one after the other on this thread;
+        // still being here means the guard page was put back after the first.
+        inline for (.{ "tm_test_crash_stack.dll", "tm_test_crash_stack2.dll" }) |name| {
+            if (mgr.byFileName(name)) |pl| {
+                s.check(pl.state == .faulted and pl.fault_code == 0xC00000FD, "stack overflow in " ++ name ++ " switched it off ({t} in {s}, 0x{X:0>8})", .{ pl.state, pl.fault_in, pl.fault_code });
+            }
+        }
         if (mgr.byFileName("tm_test_v1.dll")) |pl| {
             s.check(pl.state == .loaded and pl.version == 1 and pl.items.items.len == 2, "API 1 plugin loaded and never asked for newer methods ({t})", .{pl.state});
         }
@@ -101,6 +114,137 @@ pub const Smoke = struct {
         s.check(app.current.height() == want[1] or app.hidden, "window height includes plugin rows", .{});
         // The menu is built (and thrown away) without crashing.
         if (app.pluginMenu()) |m| _ = w.DestroyMenu(m);
+    }
+
+    fn checkTaskbar(s: *Smoke, app: *App) void {
+        const tb = app.taskbar orelse return;
+        const hwnd = tb.hwnd.?;
+        const r = tb.screenRect();
+        log.info("taskbar window mode={t} reason={t} at {any} size {d}x{d} cells={d} arrange={t} presents={d} dpi={d}", .{ tb.mode, tb.float_reason, r, tb.size[0], tb.size[1], tb.n_cells, tb.arrange, tb.presents, tb.dpi });
+        s.check(w.IsWindowVisible(hwnd) != 0, "taskbar window is visible", .{});
+        s.check(tb.presents > 0, "taskbar window drawn ({d} frames)", .{tb.presents});
+        s.check(r.width() == tb.size[0] and r.height() == tb.size[1], "taskbar window has its size ({d}x{d})", .{ r.width(), r.height() });
+        // Wine has a Shell_TrayWnd for its tray, but no task band.
+        const shell = w.FindWindowW(w.L("Shell_TrayWnd"), null);
+        const real_taskbar = if (shell) |sh|
+            w.FindWindowExW(sh, null, w.L("ReBarWindow32"), null) != null or
+                w.FindWindowExW(sh, null, w.L("WorkerW"), null) != null or
+                w.FindWindowExW(sh, null, w.L("Windows.UI.Composition.DesktopWindowContentBridge"), null) != null
+        else
+            false;
+        if (shell != null and real_taskbar) {
+            const sh = shell.?;
+            var sr: w.RECT = .{};
+            _ = w.GetWindowRect(sh, &sr);
+            log.info("Shell_TrayWnd at {any}", .{sr});
+            s.check(tb.mode != .floating, "embedded in the taskbar ({t}, {t})", .{ tb.mode, tb.float_reason });
+            s.check(r.left >= sr.left and r.right <= sr.right and r.top >= sr.top and r.bottom <= sr.bottom, "taskbar window lies inside the taskbar", .{});
+            if (tb.mode == .classic) {
+                s.check(w.GetParent(hwnd) == tb.band, "taskbar window is a child of the task band", .{});
+                const list = tb.listScreenRect().?;
+                const apart = list.right <= r.left or r.right <= list.left or list.bottom <= r.top or r.bottom <= list.top;
+                s.check(apart, "task list makes room ({any})", .{list});
+                s.tb_list = tb.list;
+                s.tb_list_full = tb.list_full;
+
+                // Explorer widens the list when buttons change; the next
+                // tick shrinks it again.
+                const full = tb.list_full.?;
+                _ = w.MoveWindow(tb.list.?, full.left, full.top, full.width(), full.height(), 1);
+                _ = tb.tick();
+                const again = tb.listScreenRect().?;
+                const r2 = tb.screenRect();
+                s.check(again.right <= r2.left or r2.right <= again.left or again.bottom <= r2.top or r2.bottom <= again.top, "task list shrunk again after explorer widened it", .{});
+
+                // On the left, then back.
+                app.settings.tbar_wnd_on_left = true;
+                tb.rebuild();
+                const l = tb.screenRect();
+                const ll = tb.listScreenRect().?;
+                s.check(l.left < ll.left or l.top < ll.top, "on the left: before the task list", .{});
+                app.settings.tbar_wnd_on_left = false;
+                tb.rebuild();
+            } else if (tb.mode == .win11) {
+                s.check(w.GetParent(hwnd) == sh, "taskbar window is a child of the taskbar", .{});
+            }
+        } else {
+            s.check(tb.mode == .floating, "no task band: floating", .{});
+            var buf: [16]snap.Monitor = undefined;
+            const mons = app_mod.monitors(&buf);
+            var inside = false;
+            for (mons) |m| inside = inside or (r.left >= m.work.left and r.right <= m.work.right and r.top >= m.work.top and r.bottom <= m.work.bottom);
+            s.check(inside, "floating taskbar window lies in a work area", .{});
+        }
+        // One row is lower than two.
+        if (tb.arrange == .two_rows) {
+            const h2 = tb.size[1];
+            app.settings.tbar_horizontal_arrange = true;
+            tb.rebuild();
+            s.check(tb.size[1] < h2, "one row is lower ({d} < {d})", .{ tb.size[1], h2 });
+            app.settings.tbar_horizontal_arrange = false;
+            tb.rebuild();
+        }
+        // Every theme, and the menu.
+        tb.redraw();
+        if (app.taskbarMenu()) |m| _ = w.DestroyMenu(m);
+    }
+
+    /// CI only (TM_SMOKE_RESTART_EXPLORER=1): ends explorer, as a crash or
+    /// an update would, to check that the window finds the new taskbar.
+    fn restartExplorer(s: *Smoke, app: *App) void {
+        var env: [8]u16 = undefined;
+        const n = w.GetEnvironmentVariableW(w.L("TM_SMOKE_RESTART_EXPLORER"), &env, env.len);
+        if (n != 1 or env[0] != '1') return;
+        const tb = app.taskbar orelse return;
+        if (tb.mode == .floating) return;
+        const shell = w.FindWindowW(w.L("Shell_TrayWnd"), null) orelse return;
+        var pid: u32 = 0;
+        _ = w.GetWindowThreadProcessId(shell, &pid);
+        const h = w.OpenProcess(w.PROCESS_TERMINATE | w.SYNCHRONIZE, 0, pid) orelse {
+            s.check(false, "could open explorer ({d})", .{w.GetLastError()});
+            return;
+        };
+        defer _ = w.CloseHandle(h);
+        _ = w.TerminateProcess(h, 1);
+        _ = w.WaitForSingleObject(h, 5000);
+        s.old_shell = shell;
+        log.info("explorer (pid {d}) ended", .{pid});
+    }
+
+    fn waitForReattach(s: *Smoke, app: *App) void {
+        const old = s.old_shell orelse return;
+        const shell = w.FindWindowW(w.L("Shell_TrayWnd"), null);
+        const attached = if (app.taskbar) |tb| tb.mode != .floating and tb.shell == shell and tb.presents > 0 else false;
+        if (shell != null and shell != old and attached) {
+            s.check(true, "taskbar window back in the new taskbar after explorer restarted ({d} steps)", .{s.restart_wait});
+            if (app.taskbar.?.mode == .classic) {
+                s.tb_list = app.taskbar.?.list;
+                s.tb_list_full = app.taskbar.?.list_full;
+            }
+            return;
+        }
+        s.restart_wait += 1;
+        // Usually Windows starts it again by itself.
+        if (s.restart_wait == 10 and shell == null and !s.explorer_launched) {
+            s.explorer_launched = true;
+            var si: w.STARTUPINFOW = .{};
+            var pi: w.PROCESS_INFORMATION = .{};
+            // CreateProcessW may write to the command line.
+            var cmd: [16:0]u16 = undefined;
+            const exe = w.L("explorer.exe");
+            @memcpy(cmd[0..exe.len], exe);
+            cmd[exe.len] = 0;
+            if (w.CreateProcessW(null, &cmd, null, null, 0, 0, null, null, &si, &pi) != 0) {
+                if (pi.hProcess) |h| _ = w.CloseHandle(h);
+                if (pi.hThread) |h| _ = w.CloseHandle(h);
+                log.info("started explorer", .{});
+            }
+        }
+        if (s.restart_wait >= 75) {
+            s.check(false, "taskbar window back after explorer restarted (shell={?}, mode={?t})", .{ shell, if (app.taskbar) |tb| tb.mode else null });
+            return;
+        }
+        s.n -= 1; // wait another step
     }
 
     pub fn step(s: *Smoke, app: *App) void {
@@ -221,6 +365,31 @@ pub const Smoke = struct {
                 app.showHistory();
             },
             9 => s.checkPlugins(app),
+            10 => {
+                const st = &app.settings;
+                st.show_taskbar_wnd = true;
+                const B = core.taskbar_layout.Builtin;
+                st.tbar_display_item = B.up.bit() | B.down.bit() | B.cpu.bit() | B.memory.bit();
+                _ = st.tbar_plugin_items.setContained("tm_test.count", true);
+                _ = st.tbar_plugin_items.setContained("tm_test.drawn", true);
+                app.updateTaskbar();
+                s.check(app.taskbar != null, "taskbar window created", .{});
+            },
+            11 => s.checkTaskbar(app),
+            12 => s.restartExplorer(app),
+            13 => s.waitForReattach(app),
+            14 => {
+                const tb = app.taskbar;
+                app.settings.show_taskbar_wnd = false;
+                app.updateTaskbar();
+                s.check(app.taskbar == null, "taskbar window closed", .{});
+                if (tb != null) if (s.tb_list) |list| {
+                    if (w.IsWindow(list) != 0) {
+                        const now = clientRectIn(list);
+                        s.check(std.meta.eql(now, s.tb_list_full.?), "task list has its full size back ({any})", .{now});
+                    }
+                };
+            },
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});
@@ -233,3 +402,16 @@ pub const Smoke = struct {
         }
     }
 };
+
+/// A window's rectangle in its parent's client coordinates.
+fn clientRectIn(hwnd: w.HWND) snap.Rect {
+    var r: w.RECT = .{};
+    _ = w.GetWindowRect(hwnd, &r);
+    var a: w.POINT = .{ .x = r.left, .y = r.top };
+    var b: w.POINT = .{ .x = r.right, .y = r.bottom };
+    if (w.GetParent(hwnd)) |p| {
+        _ = w.ScreenToClient(p, &a);
+        _ = w.ScreenToClient(p, &b);
+    }
+    return .{ .left = a.x, .top = a.y, .right = b.x, .bottom = b.y };
+}
