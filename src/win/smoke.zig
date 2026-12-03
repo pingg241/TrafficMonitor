@@ -430,6 +430,25 @@ pub const Smoke = struct {
         s.n -= 1;
     }
 
+    /// After the last glow no timer keeps drawing. The app's own sampling
+    /// (once a second) puts the real traffic back, which can change the
+    /// level once more and start one last glow, so this waits up to 2 s
+    /// for the capsule to go still rather than looking at one moment.
+    fn waitStill(s: *Smoke, app: *App) void {
+        if (app.anim == null) {
+            s.check(true, "no animation left running while collapsed", .{});
+            s.cpu_start = .now();
+            return;
+        }
+        s.wait += 1;
+        if (s.wait >= 5) {
+            s.check(false, "no animation left running while collapsed (still a {t} after 2 s)", .{app.anim.?.kind});
+            s.cpu_start = .now();
+            return;
+        }
+        s.n -= 1;
+    }
+
     fn trafficFlash(s: *Smoke, app: *App) void {
         if (!app.hidden) return;
         const before = app.handle_level;
@@ -647,12 +666,9 @@ pub const Smoke = struct {
                 log.info("cpu while collapsed with traffic changing every {d} ms: {d:.2}% of one core ({d} glows)", .{ step_ms, busy, s.flashes });
                 s.check(busy < 10, "collapsed with traffic: {d:.2}% CPU", .{busy});
                 s.check(s.flashes >= 8, "the capsule lit up on traffic changes ({d})", .{s.flashes});
+                s.wait = 0;
             },
-            38 => {
-                // The last glow is over and no timer keeps drawing.
-                s.check(app.anim == null, "no animation left running while collapsed", .{});
-                s.cpu_start = .now();
-            },
+            38 => s.waitStill(app),
             39...43 => {},
             44 => {
                 const idle = s.cpu_start.percentSince();
