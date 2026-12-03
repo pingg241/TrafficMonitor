@@ -18,6 +18,9 @@ pub const step_ms = 400;
 
 pub const Smoke = struct {
     n: u8 = 0,
+    /// Counts steps, for the watchdog (crash.startWatchdog).
+    beats: std.atomic.Value(u32) = .init(0),
+    last_logged: u8 = 255,
     failures: u32 = 0,
     checks: u32 = 0,
     docked_target: ?snap.Rect = null,
@@ -250,6 +253,9 @@ pub const Smoke = struct {
     pub fn step(s: *Smoke, app: *App) void {
         const hwnd = app.hwnd.?;
         defer s.n += 1;
+        _ = s.beats.fetchAdd(1, .release);
+        if (s.n != s.last_logged) log.info("step {d}", .{s.n});
+        s.last_logged = s.n;
         switch (s.n) {
             0 => {
                 s.check(w.IsWindowVisible(hwnd) != 0, "window is visible", .{});

@@ -266,7 +266,10 @@ pub const App = struct {
         _ = w.SetTimer(hwnd, @backingInt(Timer.housekeeping), 2000, null);
         if (!app.settings.hide_main_window) _ = w.ShowWindow(hwnd, w.SW_SHOWNOACTIVATE);
         if (app.dock_edge != .none) app.scheduleHide();
-        if (app.smoke != null) _ = w.SetTimer(hwnd, @backingInt(Timer.smoke), smoke_mod.step_ms, null);
+        if (app.smoke) |*sm| {
+            _ = w.SetTimer(hwnd, @backingInt(Timer.smoke), smoke_mod.step_ms, null);
+            @import("crash.zig").startWatchdog(&sm.beats, 60);
+        }
     }
 
     fn windowDpi(app: *App) u32 {

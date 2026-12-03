@@ -615,6 +615,19 @@ pub extern "kernel32" fn CreateProcessW(app: ?LPCWSTR, cmd: ?[*:0]u16, pattrs: ?
 
 // --- Crash reports -----------------------------------------------------------
 
+pub const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+pub const THREAD_GET_CONTEXT: u32 = 0x0008;
+pub const ThreadProc = *const fn (?*anyopaque) callconv(.winapi) u32;
+pub extern "kernel32" fn GetStdHandle(which: u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn OpenThread(access: u32, inherit: BOOL, tid: u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn SuspendThread(h: HANDLE) callconv(.winapi) u32;
+pub extern "kernel32" fn ResumeThread(h: HANDLE) callconv(.winapi) u32;
+pub extern "kernel32" fn GetThreadContext(h: HANDLE, ctx: *std.os.windows.CONTEXT) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateThread(attrs: ?*anyopaque, stack: usize, start: ThreadProc, param: ?*anyopaque, flags: u32, tid: ?*u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn ExitProcess(code: u32) callconv(.winapi) noreturn;
+pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+
 pub const EXCEPTION_RECORD = extern struct {
     ExceptionCode: u32,
     ExceptionFlags: u32,

@@ -135,3 +135,105 @@ pub fn crashOnPurpose() noreturn {
     p.* = 1;
     unreachable;
 }
+
+// --- Self-test watchdog ------------------------------------------------------
+
+const win = std.os.windows;
+
+var watch_beats: ?*const std.atomic.Value(u32) = null;
+var watch_thread: ?w.HANDLE = null;
+var watch_limit_s: u32 = 0;
+
+/// Self-test only: if `beats` stops changing for `limit_s` seconds, writes
+/// the main thread's stack to stderr and crash.log, a dump next to it, and
+/// ends the process with exit code 4, instead of hanging until CI gives up.
+/// Call on the main thread.
+pub fn startWatchdog(beats: *const std.atomic.Value(u32), limit_s: u32) void {
+    watch_beats = beats;
+    watch_limit_s = limit_s;
+    watch_thread = w.OpenThread(w.THREAD_SUSPEND_RESUME | w.THREAD_GET_CONTEXT, 0, w.GetCurrentThreadId());
+    if (watch_thread == null) return;
+    if (w.CreateThread(null, 0, watchdog, null, 0, null)) |h| _ = w.CloseHandle(h);
+}
+
+fn watchdog(_: ?*anyopaque) callconv(.winapi) u32 {
+    const beats = watch_beats.?;
+    var last = beats.load(.acquire);
+    var still: u32 = 0;
+    while (true) {
+        w.Sleep(1000);
+        const now = beats.load(.acquire);
+        if (now != last) {
+            last = now;
+            still = 0;
+            continue;
+        }
+        still += 1;
+        if (still < watch_limit_s) continue;
+        var line: [128]u8 = undefined;
+        rawLine(std.fmt.bufPrint(&line, "self-test hung (no step for {d} s); main thread stack:", .{still}) catch "hung");
+        var pcs: [48]usize = undefined;
+        const n = mainStack(&pcs);
+        for (pcs[0..n], 0..) |pc, i| {
+            var wb: [480]u8 = undefined;
+            rawLine(std.fmt.bufPrint(&line, "  #{d} {s}", .{ i, where(pc, &wb) }) catch "?");
+        }
+        if (write_dump) |dump| {
+            var pb: [700]u16 = undefined;
+            if (path("TrafficMonitor.dmp", &pb)) |p| {
+                const h = w.CreateFileW(p, w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+                if (h != w.INVALID_HANDLE_VALUE) {
+                    _ = dump(w.GetCurrentProcess(), w.GetCurrentProcessId(), h, w.MiniDumpWithThreadInfo, null, null, null);
+                    _ = w.CloseHandle(h);
+                }
+            }
+        }
+        w.ExitProcess(4);
+    }
+}
+
+/// Writes a line to stderr and crash.log without taking any lock that the
+/// stuck thread might hold.
+fn rawLine(text: []const u8) void {
+    if (w.GetStdHandle(w.STD_ERROR_HANDLE)) |h| {
+        _ = w.WriteFile(h, text.ptr, @intCast(text.len), null, null);
+        _ = w.WriteFile(h, "\r\n", 2, null, null);
+    }
+    var pb: [700]u16 = undefined;
+    const p = path("crash.log", &pb) orelse return;
+    const h = w.CreateFileW(p, w.FILE_APPEND_DATA, w.FILE_SHARE_READ, null, w.OPEN_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    if (h == w.INVALID_HANDLE_VALUE) return;
+    defer _ = w.CloseHandle(h);
+    _ = w.WriteFile(h, text.ptr, @intCast(text.len), null, null);
+    _ = w.WriteFile(h, "\r\n", 2, null, null);
+}
+
+/// The return addresses on the main thread's stack, walked with the
+/// unwind data while it is suspended.
+fn mainStack(out: []usize) usize {
+    const t = watch_thread orelse return 0;
+    if (w.SuspendThread(t) == 0xFFFFFFFF) return 0;
+    defer _ = w.ResumeThread(t);
+    var ctx: win.CONTEXT align(16) = std.mem.zeroes(win.CONTEXT);
+    ctx.ContextFlags = 0x0010000B; // CONTEXT_FULL (AMD64)
+    if (w.GetThreadContext(t, &ctx) == 0) return 0;
+    var n: usize = 0;
+    while (n < out.len and ctx.Rip != 0) {
+        const pc = ctx.Rip;
+        out[n] = pc;
+        n += 1;
+        var image_base: usize = 0;
+        var history = std.mem.zeroes(win.UNWIND_HISTORY_TABLE);
+        if (win.ntdll.RtlLookupFunctionEntry(pc, &image_base, &history)) |fe| {
+            var handler_data: ?*anyopaque = null;
+            var frame: usize = 0;
+            _ = win.ntdll.RtlVirtualUnwind(0, image_base, pc, fe, &ctx, &handler_data, &frame, null);
+        } else {
+            // A leaf function: the return address is on top of the stack.
+            if (ctx.Rsp == 0) break;
+            ctx.Rip = @as(*const u64, @ptrFromInt(ctx.Rsp)).*;
+            ctx.Rsp += 8;
+        }
+    }
+    return n;
+}

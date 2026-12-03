@@ -127,7 +127,15 @@ jobs:
             # The debug run also ends explorer to check that the taskbar
             # window finds the new taskbar (never done outside CI).
             $env:TM_SMOKE_RESTART_EXPLORER = if ($kind -eq 'debug') { '1' } else { '0' }
-            $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test', "`"$dir`"" -PassThru -Wait -RedirectStandardError "smoke-$kind.log"
+            # The app's own watchdog ends a hung self-test with exit 4 and a
+            # stack; this limit is the backstop.
+            $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test', "`"$dir`"" -PassThru -RedirectStandardError "smoke-$kind.log"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) {
+              Write-Output "::error title=smoke $kind::still running after 5 minutes, ended"
+              Stop-Process -Id $p.Id -Force
+              $p.WaitForExit()
+            }
             $code = $p.ExitCode
             "## Smoke test ($kind): exit $code" >> $env:GITHUB_STEP_SUMMARY
             '```' >> $env:GITHUB_STEP_SUMMARY
