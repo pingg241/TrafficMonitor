@@ -13,3 +13,6 @@ pub const i18n = @import("core/i18n.zig");
 pub const model = @import("core/model.zig");
 pub const store = @import("core/store.zig");
 pub const calendar = @import("core/calendar.zig");
+pub const plugin_abi = @import("core/plugin_abi.zig");
+pub const guard = @import("core/guard.zig");
+pub const plugin_host = @import("core/plugin_host.zig");

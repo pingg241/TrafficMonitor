@@ -33,6 +33,42 @@ pub fn FixedString(comptime n: usize) type {
         pub fn slice(r: *const Self) []const u8 {
             return r.buf[0..r.len];
         }
+
+        /// Treating the string as a comma-separated set (the old
+        /// `StringSet` format): whether `item` is in it.
+        pub fn contains(r: *const Self, item: []const u8) bool {
+            var it = std.mem.splitScalar(u8, r.slice(), ',');
+            while (it.next()) |e| if (e.len > 0 and std.mem.eql(u8, e, item)) return true;
+            return false;
+        }
+
+        /// Adds or removes `item` from the comma-separated set. Returns
+        /// false (and changes nothing) if adding would not fit.
+        pub fn setContained(r: *Self, item: []const u8, on: bool) bool {
+            if (item.len == 0 or std.mem.indexOfScalar(u8, item, ',') != null) return false;
+            if (r.contains(item) == on) return true;
+            var out: Self = .{};
+            var it = std.mem.splitScalar(u8, r.slice(), ',');
+            while (it.next()) |e| {
+                if (e.len == 0 or std.mem.eql(u8, e, item)) continue;
+                if (!out.append(e)) return false;
+            }
+            if (on and !out.append(item)) return false;
+            r.* = out;
+            return true;
+        }
+
+        fn append(r: *Self, e: []const u8) bool {
+            const extra = e.len + @intFromBool(r.len > 0);
+            if (r.len + extra > n) return false;
+            if (r.len > 0) {
+                r.buf[r.len] = ',';
+                r.len += 1;
+            }
+            @memcpy(r.buf[r.len..][0..e.len], e);
+            r.len += e.len;
+            return true;
+        }
     };
 }
 
@@ -99,6 +135,13 @@ pub const Settings = struct {
     docked_edge: Edge = .none,
     snap_to_edges: bool = true,
 
+    // Plugins
+    /// DLL file names not to load, comma-separated (shared with the old version).
+    plugin_disabled: FixedString(1024) = .{},
+    /// Ids of plugin items not shown in the window, comma-separated. New
+    /// plugins' items are shown until hidden.
+    plugin_hidden_items: FixedString(1024) = .{},
+
     pub const Key = struct { section: []const u8, name: []const u8 };
 
     pub const keys = .{
@@ -133,6 +176,8 @@ pub const Settings = struct {
         .edge_auto_hide = Key{ .section = "zig", .name = "edge_auto_hide" },
         .docked_edge = Key{ .section = "zig", .name = "docked_edge" },
         .snap_to_edges = Key{ .section = "zig", .name = "snap_to_edges" },
+        .plugin_disabled = Key{ .section = "config", .name = "plugin_disabled" },
+        .plugin_hidden_items = Key{ .section = "zig", .name = "plugin_hidden_items" },
     };
 
     comptime {
@@ -162,7 +207,7 @@ pub const Settings = struct {
     pub fn save(s: *const Settings, ini: *Ini) error{OutOfMemory}!void {
         inline for (@typeInfo(Settings).@"struct".field_names) |name| {
             const key: Key = @field(keys, name);
-            var buf: [300]u8 = undefined;
+            var buf: [32]u8 = undefined;
             try ini.set(key.section, key.name, formatValue(@FieldType(Settings, name), @field(s, name), &buf));
         }
     }
@@ -213,7 +258,7 @@ fn formatValue(comptime T: type, v: T, buf: []u8) []const u8 {
     return switch (@typeInfo(T)) {
         .bool => if (v) "true" else "false",
         .int => std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable,
-        .@"enum" => std.fmt.bufPrint(buf, "{d}", .{@intFromEnum(v)}) catch unreachable,
+        .@"enum" => std.fmt.bufPrint(buf, "{d}", .{@backingInt(v)}) catch unreachable,
         .@"struct" => v.slice(),
         else => @compileError("unsupported settings type " ++ @typeName(T)),
     };
@@ -296,4 +341,21 @@ test "fixed strings truncate on a UTF-8 boundary" {
     const S = FixedString(4);
     const s = S.init("a网b"); // 'a' + 3-byte char + 'b' = 5 bytes
     try testing.expectEqualStrings("a网", s.slice());
+}
+
+test "comma-separated sets" {
+    var s: FixedString(20) = .init("a.dll,b.dll");
+    try testing.expect(s.contains("b.dll"));
+    try testing.expect(!s.contains("b"));
+    try testing.expect(s.setContained("c.dll", true));
+    try testing.expectEqualStrings("a.dll,b.dll,c.dll", s.slice());
+    try testing.expect(s.setContained("a.dll", false));
+    try testing.expectEqualStrings("b.dll,c.dll", s.slice());
+    // Too long to add: unchanged.
+    try testing.expect(!s.setContained("long-name.dll", true));
+    try testing.expectEqualStrings("b.dll,c.dll", s.slice());
+    try testing.expect(!s.setContained("x,y", true));
+    var e: FixedString(8) = .init(",,a,,");
+    try testing.expect(e.setContained("a", false));
+    try testing.expectEqualStrings("", e.slice());
 }

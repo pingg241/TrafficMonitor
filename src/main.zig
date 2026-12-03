@@ -8,6 +8,9 @@ const L = w.L;
 
 pub const std_options: std.Options = .{
     .log_level = if (builtin.mode == .debug) .debug else .info,
+    // Plugin calls run under a structured exception handler (core/guard.zig);
+    // Zig's own handler would run first and end the process instead.
+    .enable_segfault_handler = false,
 };
 
 pub fn main(init: std.process.Init) !u8 {

@@ -61,10 +61,47 @@ jobs:
           zig build --color off -Doptimize=ReleaseSmall -p out-release
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::ReleaseSmall build failed"; exit 1 }
 
+      # The self-test plugins and the old PluginDemo, built with MSVC like
+      # real plugins are, and copied next to both builds. Each one is built
+      # on its own, so one failing does not stop the others.
+      - name: Build plugins with MSVC
+        id: plugins
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          New-Item -ItemType Directory -Force plugins-msvc, obj | Out-Null
+          $failed = $false
+          $jobs = @(
+            @{ name = 'tm_test'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /Foobj\tm_test.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test.dll' },
+            @{ name = 'tm_test_crash_av'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_AV /Foobj\tm_av.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_av.dll' },
+            @{ name = 'tm_test_crash_throw'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_THROW /Foobj\tm_throw.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_throw.dll' },
+            @{ name = 'tm_test_v1'; cmd = 'cl /nologo /LD /O2 /utf-8 /W3 /Foobj\tm_v1.obj tests\plugins\test_plugin_v1.c gdi32.lib user32.lib /Feplugins-msvc\tm_test_v1.dll' }
+          )
+          $jobs += @{ name = 'PluginDemo'; cmd = "msbuild PluginDemo\PluginDemo.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=$pwd/" }
+          # Each build runs from its own batch file, which avoids cmd.exe's
+          # quoting rules for a path with spaces.
+          foreach ($j in $jobs) {
+            $bat = "obj\$($j.name).cmd"
+            Set-Content -Path $bat -Encoding ascii -Value "@call `"$vcvars`" >nul", $j.cmd
+            cmd /c $bat
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error title=plugin build::$($j.name) failed"; $failed = $true }
+          }
+          if (Test-Path Bin\x64\Release\plugins\PluginDemo.dll) { Copy-Item Bin\x64\Release\plugins\PluginDemo.dll plugins-msvc\ }
+          foreach ($kind in 'debug', 'release') {
+            New-Item -ItemType Directory -Force "out-$kind\bin\plugins" | Out-Null
+            Copy-Item plugins-msvc\*.dll "out-$kind\bin\plugins\"
+          }
+          $built = (Get-ChildItem plugins-msvc\*.dll | ForEach-Object { $_.Name }) -join ', '
+          Write-Output "::notice title=plugins built::$built"
+          if ($failed) { exit 1 }
+
       # Starts the real program on the runner's desktop. It opens its window,
       # toggles details, changes DPI, docks to an edge and slides back,
       # switches theme, then closes and reports leaks through the exit code
-      # (0 ok, 1 a check failed, 2 leak, 3 could not start).
+      # (0 ok, 1 a check failed, 2 leak, 3 could not start). With the MSVC
+      # plugins present it also checks loading, drawing, crash isolation and
+      # unloading of plugins.
       - name: Smoke test (real window)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -87,6 +124,21 @@ jobs:
             if ($code -eq 0) { Write-Output "::notice title=smoke $kind passed (exit 0)::$log" }
             else { Write-Output "::error title=smoke $kind exit code $code::$log"; $failed = $true }
             if (-not (Test-Path (Join-Path $dir 'config.ini'))) { Write-Output "::error title=smoke $kind::config.ini was not written"; $failed = $true }
+            # Every plugin that was built must have been checked.
+            $want = @{
+              'tm_test.dll' = 'ok   plugin tm_test loaded';
+              'tm_test_crash_av.dll' = 'ok   crashing plugin switched off';
+              'tm_test_crash_throw.dll' = 'ok   plugin throwing a C\+\+ exception switched off';
+              'tm_test_v1.dll' = 'ok   API 1 plugin loaded';
+              'PluginDemo.dll' = 'ok   PluginDemo loaded'
+            }
+            foreach ($f in $want.Keys) {
+              if (Test-Path "out-$kind\bin\plugins\$f") {
+                if (-not (Select-String -Path "smoke-$kind.log" -Pattern $want[$f] -Quiet)) {
+                  Write-Output "::error title=smoke $kind::no passing check for $f"; $failed = $true
+                }
+              }
+            }
           }
           if ($failed) { exit 1 }
 
@@ -98,6 +150,7 @@ jobs:
             out-release/bin/TrafficMonitor.exe
             out-debug/bin/TrafficMonitor.exe
             out-debug/bin/TrafficMonitor.pdb
+            plugins-msvc/*.dll
             tests.log
             smoke-*.log
           if-no-files-found: warn

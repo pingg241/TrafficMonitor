@@ -323,6 +323,9 @@ pub const NIF_MESSAGE: u32 = 0x1;
 pub const NIF_ICON: u32 = 0x2;
 pub const NIF_TIP: u32 = 0x4;
 pub const NIF_SHOWTIP: u32 = 0x80;
+pub const NIF_INFO: u32 = 0x10;
+pub const NIIF_INFO: u32 = 0x1;
+pub const NIIF_NOSOUND: u32 = 0x10;
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
@@ -476,6 +479,40 @@ pub const GetDpiForWindowFn = *const fn (HWND) callconv(.winapi) u32;
 pub const SetProcessDpiAwarenessContextFn = *const fn (HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetProcAddress(module: HINSTANCE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn LoadLibraryW(name: LPCWSTR) callconv(.winapi) ?HINSTANCE;
+pub extern "kernel32" fn LoadLibraryExW(name: LPCWSTR, file: ?*anyopaque, flags: u32) callconv(.winapi) ?HINSTANCE;
+pub extern "kernel32" fn FreeLibrary(module: HINSTANCE) callconv(.winapi) BOOL;
+pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+pub extern "kernel32" fn SetErrorMode(mode: u32) callconv(.winapi) u32;
+pub const SEM_FAILCRITICALERRORS: u32 = 0x1;
+pub const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: u32 = 0,
+    ftCreationTime: FILETIME = .{},
+    ftLastAccessTime: FILETIME = .{},
+    ftLastWriteTime: FILETIME = .{},
+    nFileSizeHigh: u32 = 0,
+    nFileSizeLow: u32 = 0,
+    dwReserved0: u32 = 0,
+    dwReserved1: u32 = 0,
+    cFileName: [260]u16 = @splat(0),
+    cAlternateFileName: [14]u16 = @splat(0),
+};
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+pub extern "kernel32" fn FindFirstFileW(pattern: LPCWSTR, data: *WIN32_FIND_DATAW) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn FindNextFileW(h: HANDLE, data: *WIN32_FIND_DATAW) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateDirectoryW(path: LPCWSTR, attrs: ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FindClose(h: HANDLE) callconv(.winapi) BOOL;
+
+pub extern "gdi32" fn GdiFlush() callconv(.winapi) BOOL;
+pub extern "gdi32" fn SetTextColor(dc: HDC, color: u32) callconv(.winapi) u32;
+pub extern "gdi32" fn SetBkMode(dc: HDC, mode: i32) callconv(.winapi) i32;
+pub const TRANSPARENT: i32 = 1;
+pub extern "gdi32" fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: LPCWSTR) callconv(.winapi) ?HGDIOBJ;
+pub const FW_NORMAL: i32 = 400;
+pub const DEFAULT_CHARSET: u32 = 1;
+pub const CLEARTYPE_QUALITY: u32 = 5;
 
 // --- gdi32 ----------------------------------------------------------------------
 
@@ -591,6 +628,22 @@ pub const gdip = struct {
     pub extern "gdiplus" fn GdipSetStringFormatAlign(format: *StringFormat, al: i32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipSetStringFormatLineAlign(format: *StringFormat, al: i32) callconv(.winapi) Status;
     pub extern "gdiplus" fn GdipDrawString(g: *Graphics, str: [*]const u16, len: i32, font: *const Font, rect: *const RectF, format: ?*const StringFormat, brush: *const Brush) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipFlush(g: *Graphics, intent: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipSetClipRectI(g: *Graphics, x: i32, y: i32, w: i32, h: i32, mode: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipFillRectangleI(g: *Graphics, brush: *Brush, x: i32, y: i32, w: i32, h: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipDrawRectangleI(g: *Graphics, pen: *Pen, x: i32, y: i32, w: i32, h: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipDrawLineI(g: *Graphics, pen: *Pen, x1: i32, y1: i32, x2: i32, y2: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipSetPenDashStyle(pen: *Pen, style: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipCreateBitmapFromHBITMAP(hbm: *anyopaque, pal: ?*anyopaque, bitmap: *?*Bitmap) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipCreateBitmapFromHICON(hicon: *anyopaque, bitmap: *?*Bitmap) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipGetImageWidth(image: *Image, w: *u32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipGetImageHeight(image: *Image, h: *u32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipDrawImageRectI(g: *Graphics, image: *Image, x: i32, y: i32, w: i32, h: i32) callconv(.winapi) Status;
+    pub extern "gdiplus" fn GdipSetCompositingMode(g: *Graphics, mode: i32) callconv(.winapi) Status;
+    pub const DashStyleDot: i32 = 2;
+    pub const CombineModeReplace: i32 = 0;
+    pub const CombineModeIntersect: i32 = 1;
+    pub const FlushIntentionSync: i32 = 1;
     pub extern "gdiplus" fn GdipMeasureString(g: *Graphics, str: [*]const u16, len: i32, font: *const Font, layout: *const RectF, format: ?*const StringFormat, bbox: *RectF, fitted: ?*i32, lines: ?*i32) callconv(.winapi) Status;
 };
 

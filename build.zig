@@ -17,6 +17,9 @@ const core_test_files = [_][]const u8{
     "src/core/model.zig",
     "src/core/store.zig",
     "src/core/calendar.zig",
+    "src/core/plugin_abi.zig",
+    "src/core/guard.zig",
+    "src/core/plugin_host.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and
@@ -25,6 +28,7 @@ const win_test_files = [_][]const u8{
     "src/win/w32.zig",
     "src/win/sys.zig",
     "src/win/history_window.zig",
+    "src/win/plugins.zig",
 };
 
 pub fn build(b: *std.Build) void {
@@ -41,6 +45,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    addGuard(b, core, target);
 
     // --- Application -----------------------------------------------------
     const exe_mod = b.createModule(.{
@@ -57,6 +62,29 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "TrafficMonitor", .root_module = exe_mod });
     exe.subsystem = .windows;
     b.installArtifact(exe);
+
+    // Self-test plugins (tests/plugins), built into bin/plugins. CI builds
+    // the same sources with MSVC instead.
+    if (b.option(bool, "test-plugins", "Also build the self-test plugin DLLs") orelse false) {
+        const Variant = struct { name: []const u8, src: []const u8, define: ?[]const u8 };
+        const variants = [_]Variant{
+            .{ .name = "tm_test", .src = "tests/plugins/test_plugin.cpp", .define = null },
+            .{ .name = "tm_test_crash_av", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_AV" },
+            .{ .name = "tm_test_crash_throw", .src = "tests/plugins/test_plugin.cpp", .define = "TM_CRASH_THROW" },
+            .{ .name = "tm_test_v1", .src = "tests/plugins/test_plugin_v1.c", .define = null },
+        };
+        for (variants) |v| {
+            const m = b.createModule(.{ .target = target, .optimize = optimize });
+            const cpp = std.mem.endsWith(u8, v.src, ".cpp");
+            if (cpp) m.link_libcpp = true else m.link_libc = true;
+            m.linkSystemLibrary("gdi32", .{});
+            if (v.define) |d| m.addCMacro(d, "1");
+            m.addCSourceFile(.{ .file = b.path(v.src), .flags = &.{"-fms-extensions"} });
+            const lib = b.addLibrary(.{ .name = v.name, .linkage = .dynamic, .root_module = m });
+            const inst = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = "bin/plugins" } }, .implib_dir = .disabled, .pdb_dir = .disabled });
+            b.getInstallStep().dependOn(&inst.step);
+        }
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -77,6 +105,7 @@ pub fn build(b: *std.Build) void {
 
     if (test_target.result.os.tag == .windows) {
         const test_core = b.createModule(.{ .root_source_file = b.path("src/core.zig"), .target = test_target, .optimize = optimize });
+        addGuard(b, test_core, test_target);
         for (win_test_files) |path| addModuleTest(b, test_step, path, test_target, optimize, test_filters, test_core);
     }
 }
@@ -91,7 +120,7 @@ fn addModuleTest(
     core: ?*std.Build.Module,
 ) void {
     const mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
-    if (core) |c| mod.addImport("core", c);
+    if (core) |c| mod.addImport("core", c) else addGuard(b, mod, target);
     if (target.result.os.tag == .windows) {
         for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi" }) |lib|
             mod.linkSystemLibrary(lib, .{});
@@ -105,4 +134,12 @@ fn addModuleTest(
     // Report every test, not just failures.
     run.has_side_effects = true;
     step.dependOn(&run.step);
+}
+
+/// The structured exception handler that plugin calls run under
+/// (src/core/guard.c). Only Windows has it; elsewhere guard.zig calls
+/// directly.
+fn addGuard(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag != .windows) return;
+    mod.addCSourceFile(.{ .file = b.path("src/core/guard.c"), .flags = &.{"-fms-extensions"} });
 }

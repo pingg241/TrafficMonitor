@@ -55,11 +55,54 @@ pub const Layout = struct {
     pub const radius = 9;
     pub const value_size = 13;
     pub const label_size = 11;
+    /// Plugin item rows under the speeds.
+    pub const item_h = 18;
+    pub const items_gap = 4;
 
-    pub fn height(details: bool) i32 {
-        const extra: i32 = if (details) details_h else 0;
+    /// Top of the first plugin item row.
+    pub fn itemsTop(details: bool) i32 {
+        return pad_y + row_h * 2 + (if (details) @as(i32, details_h) else 0) + items_gap;
+    }
+
+    pub fn height(details: bool, items: usize) i32 {
+        var extra: i32 = if (details) details_h else 0;
+        if (items > 0) extra += items_gap + item_h * @as(i32, @intCast(items));
         return pad_y * 2 + row_h * 2 + extra;
     }
+};
+
+/// One plugin item row: a label and a value, or a custom-drawn area.
+pub const Row = struct {
+    label: []const u8 = "",
+    value: []const u8 = "",
+    custom: bool = false,
+};
+
+/// Where a custom-drawn row may draw, in device pixels of the surface.
+pub const Target = struct {
+    graphics: *g.Graphics,
+    /// The surface's GDI device context, for plugins that draw with GDI.
+    dc: w.HDC,
+    /// The surface's pixels (premultiplied BGRA, top-down) and width.
+    bits: [*]u32,
+    stride: usize,
+    /// Rows in `bits`.
+    rows: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    palette: Palette,
+    dark: bool,
+    scale: f32,
+    /// The label font, for text drawn through the drawer interface.
+    font: *g.Font,
+    gdi_font: ?w.HGDIOBJ,
+};
+
+pub const CustomDraw = struct {
+    ctx: *anyopaque,
+    draw: *const fn (ctx: *anyopaque, row: usize, t: *const Target) void,
 };
 
 /// Everything a frame needs, already formatted.
@@ -83,6 +126,9 @@ pub const Frame = struct {
     collapsed: core.snap.Edge = .none,
     strip_px: i32 = 0,
     palette: Palette,
+    dark: bool = true,
+    rows: []const Row = &.{},
+    custom: ?CustomDraw = null,
 };
 
 pub const Error = error{GdiFailed};
@@ -93,6 +139,10 @@ fn check(s: g.Status) Error!void {
 
 pub const Renderer = struct {
     token: usize = 0,
+    /// A GDI font like the label font, selected into `dc` for plugins that
+    /// draw text with GDI.
+    gdi_font: ?w.HGDIOBJ = null,
+    font_name: [*:0]const u16 = &[_:0]u16{},
     family: ?*g.FontFamily = null,
     value_font: ?*g.Font = null,
     label_font: ?*g.Font = null,
@@ -108,7 +158,7 @@ pub const Renderer = struct {
     height: i32 = 0,
 
     pub fn init(font_name: [:0]const u16, scale: f32) Error!Renderer {
-        var r: Renderer = .{};
+        var r: Renderer = .{ .font_name = font_name };
         errdefer r.deinit();
         try check(g.GdiplusStartup(&r.token, &.{}, null));
         if (g.GdipCreateFontFamilyFromName(font_name, null, &r.family) != g.Ok) {
@@ -130,6 +180,7 @@ pub const Renderer = struct {
         if (r.right) |f| _ = g.GdipDeleteStringFormat(f);
         if (r.left) |f| _ = g.GdipDeleteStringFormat(f);
         if (r.family) |f| _ = g.GdipDeleteFontFamily(f);
+        if (r.gdi_font) |f| _ = w.DeleteObject(f);
         if (r.token != 0) g.GdiplusShutdown(r.token);
         r.* = .{};
     }
@@ -142,6 +193,9 @@ pub const Renderer = struct {
         r.scale = scale;
         try check(g.GdipCreateFont(r.family.?, Layout.value_size * scale, g.FontStyleBold, g.UnitPixel, &r.value_font));
         try check(g.GdipCreateFont(r.family.?, Layout.label_size * scale, g.FontStyleRegular, g.UnitPixel, &r.label_font));
+        if (r.gdi_font) |f| _ = w.DeleteObject(f);
+        const px_h: i32 = @intFromFloat(@round(Layout.label_size * scale));
+        r.gdi_font = w.CreateFontW(-px_h, 0, 0, 0, w.FW_NORMAL, 0, 0, 0, w.DEFAULT_CHARSET, 0, 0, w.CLEARTYPE_QUALITY, 0, r.font_name);
     }
 
     pub fn px(r: *const Renderer, dip: anytype) i32 {
@@ -298,6 +352,47 @@ const Ctx = struct {
             c.meter(pad_x, y, half, h, f.cpu_label, f.cpu_text, f.cpu_frac, pal);
             c.meter(pad_x + half + c.s(10), y, half, h, f.mem_label, f.mem_text, f.mem_frac, pal);
         }
+
+        if (f.rows.len > 0) {
+            var y = rows_bottom + (if (f.details) c.s(Layout.details_h) else 0) + c.s(Layout.items_gap);
+            // A hairline between the speeds and the plugin items.
+            var line: ?*g.Pen = null;
+            if (g.GdipCreatePen1(pal.track, 1, g.UnitPixel, &line) == g.Ok) {
+                defer _ = g.GdipDeletePen(line.?);
+                const pts = [2]g.PointF{ .{ .x = pad_x, .y = y - c.s(2) }, .{ .x = c.w - pad_x, .y = y - c.s(2) } };
+                _ = g.GdipDrawLines(c.g, line.?, &pts, 2);
+            }
+            const item_h = c.s(Layout.item_h);
+            for (f.rows, 0..) |row, i| {
+                if (row.custom) {
+                    if (f.custom) |cd| {
+                        const t: Target = .{
+                            .graphics = c.g,
+                            .dc = c.r.dc.?,
+                            .bits = @ptrCast(@alignCast(c.r.bits.?)),
+                            .stride = @intCast(c.r.width),
+                            .rows = @intCast(c.r.height),
+                            .x = @intFromFloat(@round(pad_x)),
+                            .y = @intFromFloat(@round(y)),
+                            .w = @intFromFloat(@round(c.w - pad_x * 2)),
+                            .h = @intFromFloat(@round(item_h)),
+                            .palette = pal,
+                            .dark = f.dark,
+                            .scale = c.r.scale,
+                            .font = c.r.label_font.?,
+                            .gdi_font = c.r.gdi_font,
+                        };
+                        _ = g.GdipResetClip(c.g);
+                        cd.draw(cd.ctx, i, &t);
+                        _ = g.GdipResetClip(c.g);
+                    }
+                } else {
+                    c.text(row.label, c.r.label_font.?, c.r.left.?, pad_x, y, c.w - pad_x * 2, item_h, pal.dim);
+                    c.text(row.value, c.r.label_font.?, c.r.right.?, pad_x, y, c.w - pad_x * 2, item_h, pal.text);
+                }
+                y += item_h;
+            }
+        }
     }
 
     /// A small label + value with a thin usage bar underneath.
@@ -336,10 +431,12 @@ const Ctx = struct {
     }
 
     fn text(c: Ctx, utf8: []const u8, font: *g.Font, fmt: *g.StringFormat, x: f32, y: f32, width: f32, h: f32, color: u32) void {
-        var buf: [96]u16 = undefined;
-        // A UTF-16 string never has more units than its UTF-8 form has bytes.
-        if (utf8.len > buf.len) return;
-        const n = std.unicode.wtf8ToWtf16Le(&buf, utf8) catch return;
+        var buf: [128]u16 = undefined;
+        // A UTF-16 string never has more units than its UTF-8 form has
+        // bytes; longer text is cut at a character boundary.
+        var len = @min(utf8.len, buf.len);
+        while (len < utf8.len and len > 0 and (utf8[len] & 0xC0) == 0x80) len -= 1;
+        const n = std.unicode.wtf8ToWtf16Le(&buf, utf8[0..len]) catch return;
         var b: ?*g.Brush = null;
         if (g.GdipCreateSolidFill(color, &b) != g.Ok) return;
         defer _ = g.GdipDeleteBrush(b.?);

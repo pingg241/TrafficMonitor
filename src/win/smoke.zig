@@ -32,6 +32,77 @@ pub const Smoke = struct {
         }
     }
 
+    /// Checks the self-test plugins that are present in bin\plugins (CI
+    /// puts them there; the workflow checks that they were all found).
+    fn checkPlugins(s: *Smoke, app: *App) void {
+        const p = app.plugins orelse {
+            log.info("no plugin support", .{});
+            return;
+        };
+        const mgr = &p.mgr;
+        for (mgr.plugins.items) |*pl| {
+            log.info("plugin {s}: state={t} version={d} items={d} fault={s} 0x{X:0>8} error={d}", .{ pl.file_name, pl.state, pl.version, pl.items.items.len, pl.fault_in, pl.fault_code, pl.os_error });
+        }
+        log.info("plugin rows={d} draws_ex={d} draws_legacy={d}", .{ app.plugin_rows, p.draws_ex, p.draws_legacy });
+
+        if (mgr.byFileName("tm_test.dll")) |pl| {
+            s.check(pl.state == .loaded and pl.version == 8 and pl.items.items.len == 3, "plugin tm_test loaded with 3 items", .{});
+            var buf: [64]u16 = undefined;
+            if (mgr.findItem("tm_test.count")) |ref| {
+                const v = mgr.text(ref, .value, &buf) orelse &.{};
+                s.check(v.len > 0 and !(v.len == 1 and v[0] == '0'), "plugin tm_test sampled (count {f})", .{std.unicode.fmtUtf16Le(v)});
+                s.check(!mgr.mouse(ref, .left_click, 1, 1, null, 0), "plugin mouse event delivered", .{});
+            } else s.check(false, "plugin tm_test count item found", .{});
+            if (mgr.findItem("tm_test.host")) |ref| {
+                const v = mgr.text(ref, .value, &buf) orelse &.{};
+                s.check(v.len > 0 and v[0] != '(', "plugin read a value from the host ({f})", .{std.unicode.fmtUtf16Le(v)});
+            } else s.check(false, "plugin tm_test host item found", .{});
+            s.check(p.draws_ex > 0, "custom item drawn through the drawer ({d} times)", .{p.draws_ex});
+
+            // Hide one of its items and show it again.
+            const before = app.plugin_rows;
+            _ = app.settings.plugin_hidden_items.setContained("tm_test.host", true);
+            p.refreshShown(app.settings.plugin_hidden_items.slice());
+            app.plugin_rows = p.rowCount();
+            app.relayout();
+            s.check(app.plugin_rows + 1 == before, "hiding a plugin item removes its row ({d} -> {d})", .{ before, app.plugin_rows });
+            _ = app.settings.plugin_hidden_items.setContained("tm_test.host", false);
+            p.refreshShown(app.settings.plugin_hidden_items.slice());
+            app.plugin_rows = p.rowCount();
+            app.relayout();
+            const pi = for (mgr.plugins.items, 0..) |*x, i| {
+                if (x == pl) break i;
+            } else 0;
+            s.check(mgr.commandCount(pi) == 1, "plugin command listed", .{});
+            mgr.runCommand(pi, 0, null);
+        }
+        if (mgr.byFileName("tm_test_crash_av.dll")) |pl| {
+            s.check(pl.state == .faulted and pl.fault_code == 0xC0000005, "crashing plugin switched off ({t} in {s})", .{ pl.state, pl.fault_in });
+        }
+        if (mgr.byFileName("tm_test_crash_throw.dll")) |pl| {
+            s.check(pl.state == .faulted, "plugin throwing a C++ exception switched off ({t} in {s}, 0x{X:0>8})", .{ pl.state, pl.fault_in, pl.fault_code });
+        }
+        if (mgr.byFileName("tm_test_v1.dll")) |pl| {
+            s.check(pl.state == .loaded and pl.version == 1 and pl.items.items.len == 2, "API 1 plugin loaded and never asked for newer methods ({t})", .{pl.state});
+        }
+        if (mgr.byFileName("tm_test_v1.dll") != null) {
+            s.check(p.draws_legacy > 0, "old plugin drew with GDI ({d} times)", .{p.draws_legacy});
+        }
+        if (mgr.byFileName("PluginDemo.dll")) |pl| {
+            s.check(pl.state == .loaded and pl.items.items.len >= 3, "PluginDemo loaded ({t}, {d} items, error {d})", .{ pl.state, pl.items.items.len, pl.os_error });
+        }
+        // Rows: every item of the plugins still running.
+        var expected: usize = 0;
+        for (mgr.plugins.items) |*pl| {
+            if (pl.active()) expected += pl.items.items.len;
+        }
+        s.check(app.plugin_rows == @min(expected, @import("plugins.zig").max_rows), "window has a row per running plugin item ({d})", .{app.plugin_rows});
+        const want = app.sizeForDpi(app.dpi);
+        s.check(app.current.height() == want[1] or app.hidden, "window height includes plugin rows", .{});
+        // The menu is built (and thrown away) without crashing.
+        if (app.pluginMenu()) |m| _ = w.DestroyMenu(m);
+    }
+
     pub fn step(s: *Smoke, app: *App) void {
         const hwnd = app.hwnd.?;
         defer s.n += 1;
@@ -149,6 +220,7 @@ pub const Smoke = struct {
                 // Left open at exit, it must still be cleaned up.
                 app.showHistory();
             },
+            9 => s.checkPlugins(app),
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});

@@ -11,6 +11,7 @@ const platform = @import("platform.zig");
 const render = @import("render.zig");
 const smoke_mod = @import("smoke.zig");
 const history_window = @import("history_window.zig");
+const plugins_mod = @import("plugins.zig");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -58,10 +59,18 @@ const Cmd = enum(u16) {
     conn_info,
     toggle_window,
     open_dir,
+    open_plugin_dir,
     exit,
     _,
 
     const opacity_base = 200;
+    // Plugin menu ranges.
+    const plugin_item_base = 2000; // + index into Plugins' item list
+    const plugin_cmd_base = 3000; // + plugin * 32 + command
+    const plugin_options_base = 5100; // + plugin
+    const plugin_about_base = 5200;
+    const plugin_toggle_base = 5300;
+    const max_plugins = 64;
     const opacity_steps = [_]u8{ 100, 90, 80, 70, 60, 50 };
     const conn_base = 1000;
 };
@@ -121,6 +130,9 @@ pub const App = struct {
     /// The traffic history window while it is open; it clears this itself
     /// when it closes.
     history_win: ?*history_window.HistoryWindow = null,
+    plugins: ?*plugins_mod.Plugins = null,
+    /// Plugin rows the window is sized for.
+    plugin_rows: usize = 0,
 
     up_buf: [32]u8 = undefined,
     down_buf: [32]u8 = undefined,
@@ -178,6 +190,7 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         const gpa = app.gpa;
+        if (app.plugins) |p| p.destroy();
         app.sampler.deinit(gpa);
         app.model.deinit(gpa);
         app.renderer.deinit();
@@ -232,15 +245,16 @@ pub const App = struct {
         ) orelse return error.CreateWindow;
         app.hwnd = hwnd;
 
+        app.loadPlugins();
         app.placeInitially();
         app.applyStyles();
         app.sample();
         app.addTray();
-        _ = w.SetTimer(hwnd, @intFromEnum(Timer.sample), app.settings.monitor_time_span, null);
-        _ = w.SetTimer(hwnd, @intFromEnum(Timer.housekeeping), 2000, null);
+        _ = w.SetTimer(hwnd, @backingInt(Timer.sample), app.settings.monitor_time_span, null);
+        _ = w.SetTimer(hwnd, @backingInt(Timer.housekeeping), 2000, null);
         if (!app.settings.hide_main_window) _ = w.ShowWindow(hwnd, w.SW_SHOWNOACTIVATE);
         if (app.dock_edge != .none) app.scheduleHide();
-        if (app.smoke != null) _ = w.SetTimer(hwnd, @intFromEnum(Timer.smoke), smoke_mod.step_ms, null);
+        if (app.smoke != null) _ = w.SetTimer(hwnd, @backingInt(Timer.smoke), smoke_mod.step_ms, null);
     }
 
     fn windowDpi(app: *App) u32 {
@@ -257,7 +271,7 @@ pub const App = struct {
         const s = @as(f32, @floatFromInt(dpi)) / w.USER_DEFAULT_SCREEN_DPI;
         return .{
             @intFromFloat(@round(render.Layout.width * s)),
-            @intFromFloat(@round(@as(f32, @floatFromInt(render.Layout.height(app.settings.show_details))) * s)),
+            @intFromFloat(@round(@as(f32, @floatFromInt(render.Layout.height(app.settings.show_details, app.plugin_rows))) * s)),
         };
     }
 
@@ -329,6 +343,82 @@ pub const App = struct {
         };
         app.accent = platform.accentColor();
         if (app.history_win) |hw| hw.applyTheme();
+        if (app.plugins) |p| p.accent = app.accent;
+    }
+
+    // --- Plugins -----------------------------------------------------------------
+
+    fn loadPlugins(app: *App) void {
+        const p = plugins_mod.Plugins.create(app.gpa, app.lang, app.dir_path, app.settings.plugin_disabled.slice()) catch |e| {
+            log.warn("plugins unavailable: {t}", .{e});
+            return;
+        };
+        app.plugins = p;
+        p.hwnd = app.hwnd;
+        p.accent = app.accent;
+        p.notify = .{ .ctx = app, .f = pluginNotify };
+        app.updatePluginValues();
+        p.sendSettings();
+        p.refreshShown(app.settings.plugin_hidden_items.slice());
+        app.plugin_rows = p.rowCount();
+    }
+
+    fn updatePluginValues(app: *App) void {
+        const p = app.plugins orelse return;
+        const m = &app.model;
+        const t = m.todayTotals();
+        p.values = .{
+            .up = m.tx_rate,
+            .down = m.rx_rate,
+            .cpu = m.cpu_percent,
+            .memory = if (m.memory) |mem| mem.percent() else null,
+            .today_up = t.up_bytes,
+            .today_down = t.down_bytes,
+            .unit = app.unitOptions(),
+            .hide_percent = app.settings.hide_percent,
+        };
+        p.dpi = app.dpi;
+    }
+
+    fn pluginNotify(ctx: *anyopaque, msg: []const u16) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (!app.tray_added) return;
+        var t = app.tray;
+        t.uFlags = w.NIF_INFO;
+        t.dwInfoFlags = w.NIIF_INFO | w.NIIF_NOSOUND;
+        const n = @min(msg.len, t.szInfo.len - 1);
+        @memcpy(t.szInfo[0..n], msg[0..n]);
+        t.szInfo[n] = 0;
+        const title = i18n.get(app.lang, .plugin_notification);
+        const tn = @min(title.len, t.szInfoTitle.len - 1);
+        @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
+        t.szInfoTitle[tn] = 0;
+        _ = w.Shell_NotifyIconW(w.NIM_MODIFY, &t);
+    }
+
+    /// The plugin row under the cursor, if any.
+    fn pluginRowAtCursor(app: *App) ?core.plugin_host.ItemRef {
+        const p = app.plugins orelse return null;
+        if (app.plugin_rows == 0 or app.hidden) return null;
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        const y_dip = @as(f32, @floatFromInt(pt.y - app.current.top)) / app.scale();
+        const top: f32 = @floatFromInt(render.Layout.itemsTop(app.settings.show_details));
+        if (y_dip < top) return null;
+        const row: usize = @intFromFloat((y_dip - top) / render.Layout.item_h);
+        return p.rowItem(row);
+    }
+
+    /// Passes a click to the plugin item under the cursor. True if the
+    /// plugin handled it.
+    fn pluginMouse(app: *App, ev: core.plugin_abi.MouseEvent) bool {
+        const p = app.plugins orelse return false;
+        const ref = app.pluginRowAtCursor() orelse return false;
+        var pt: w.POINT = .{};
+        _ = w.GetCursorPos(&pt);
+        const handled = p.mgr.mouse(ref, ev, pt.x - app.current.left, pt.y - app.current.top, @ptrCast(app.hwnd), 0);
+        if (handled) app.redraw();
+        return handled;
     }
 
     // --- Sampling and drawing ------------------------------------------------
@@ -352,6 +442,8 @@ pub const App = struct {
             app.saveHistory();
             app.last_history_save_ns = now;
         }
+        app.updatePluginValues();
+        if (app.plugins) |p| p.sample();
         app.redraw();
         app.updateTrayTip();
         if (app.history_win) |hw| hw.refresh();
@@ -378,6 +470,7 @@ pub const App = struct {
             .swap = app.settings.swap_up_down,
             .details = app.settings.show_details,
             .palette = .get(app.dark, app.accent),
+            .dark = app.dark,
             .cpu_label = i18n.utf8(app.lang, .label_cpu),
             .mem_label = i18n.utf8(app.lang, .label_mem),
         };
@@ -392,6 +485,15 @@ pub const App = struct {
                     .available => units.formatSize(&app.mem_buf, mem.available, .{ .short = true }),
                 };
             } else frame.mem_text = "-";
+        }
+        if (app.plugins) |p| {
+            frame.rows = p.frameRows();
+            frame.custom = p.customDraw();
+            // A plugin that crashed loses its rows: shrink the window.
+            if (frame.rows.len != app.plugin_rows) {
+                app.plugin_rows = frame.rows.len;
+                return app.relayout();
+            }
         }
         if (app.settings.show_graph) {
             frame.graph = .{ .rx = &m.rx_graph, .tx = &m.tx_graph, .max = m.graphMax() };
@@ -445,12 +547,12 @@ pub const App = struct {
 
     pub fn startAnim(app: *App, to: Rect) void {
         app.anim = .{ .from = app.current, .to = to, .start_ns = app.clock.nowNs() };
-        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.animate), 15, null);
+        _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.animate), 15, null);
     }
 
     fn stepAnim(app: *App) void {
         const a = app.anim orelse {
-            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.animate));
+            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.animate));
             return;
         };
         const elapsed = app.clock.nowNs() -| a.start_ns;
@@ -460,14 +562,14 @@ pub const App = struct {
         _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
         if (t >= 1) {
             app.anim = null;
-            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.animate));
+            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.animate));
             if (app.hidden) app.redraw(); // switch to the strip
         }
     }
 
     fn scheduleHide(app: *App) void {
         if (app.dock_edge == .none or app.hidden) return;
-        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay), hide_delay_ms, null);
+        _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.hide_delay), hide_delay_ms, null);
     }
 
     fn collapse(app: *App) void {
@@ -503,7 +605,7 @@ pub const App = struct {
 
     fn onMouseMove(app: *App) void {
         app.trackLeave();
-        _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay));
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
         if (app.hidden) return app.expand();
         app.dragStep();
     }
@@ -541,7 +643,7 @@ pub const App = struct {
 
     fn onDragTimer(app: *App) void {
         if (app.drag == null) {
-            _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.drag));
+            _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.drag));
             return;
         }
         app.dragStep();
@@ -559,7 +661,7 @@ pub const App = struct {
             .start_y = pt.y,
         };
         _ = w.SetCapture(app.hwnd.?);
-        _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.drag), 10, null);
+        _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.drag), 10, null);
     }
 
     fn onLButtonUp(app: *App) void {
@@ -567,9 +669,12 @@ pub const App = struct {
         app.dragStep(); // land exactly where the button was released
         const d = app.drag.?;
         app.drag = null;
-        _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.drag));
+        _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.drag));
         if (w.GetCapture() == app.hwnd) _ = w.ReleaseCapture();
-        if (!d.moved) return;
+        if (!d.moved) {
+            _ = app.pluginMouse(.left_click);
+            return;
+        }
         app.shown = app.current;
         var buf: [16]snap.Monitor = undefined;
         app.dock_edge = if (app.autoHideAllowed()) snap.hideEdge(app.shown, monitors(&buf)) else .none;
@@ -579,6 +684,7 @@ pub const App = struct {
     }
 
     fn onDoubleClick(app: *App) void {
+        if (app.pluginMouse(.double_click)) return;
         switch (app.settings.double_click_action) {
             .connection_info => app.showConnectionInfo(),
             .history => app.showHistory(),
@@ -615,7 +721,7 @@ pub const App = struct {
             names.deinit(app.gpa);
         }
         const conn = w.CreatePopupMenu() orelse return;
-        _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(st.auto_select or app.model.selection_missing), @intFromEnum(Cmd.conn_auto), t(app, .menu_auto_select));
+        _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(st.auto_select or app.model.selection_missing), @backingInt(Cmd.conn_auto), t(app, .menu_auto_select));
         _ = w.AppendMenuW(conn, w.MF_SEPARATOR, 0, null);
         for (app.sampler.ifaces.items) |i| {
             if (!core.model.Model.selectable(i)) continue;
@@ -636,26 +742,26 @@ pub const App = struct {
             _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(selected), Cmd.conn_base + names.items.len - 1, utf16z(&wbuf, label));
         }
         _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(conn), t(app, .menu_connection));
-        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.conn_info), t(app, .menu_connection_info));
-        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.history), t(app, .menu_history));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.conn_info), t(app, .menu_connection_info));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.history), t(app, .menu_history));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
 
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_details), @intFromEnum(Cmd.show_details), t(app, .menu_show_details));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_graph), @intFromEnum(Cmd.show_graph), t(app, .menu_show_graph));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_details), @backingInt(Cmd.show_details), t(app, .menu_show_details));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_graph), @backingInt(Cmd.show_graph), t(app, .menu_show_graph));
 
         const unit_menu = w.CreatePopupMenu() orelse return;
-        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .auto), @intFromEnum(Cmd.unit_auto), t(app, .menu_unit_auto));
-        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .kilo), @intFromEnum(Cmd.unit_kilo), t(app, .menu_unit_kilo));
-        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .mega), @intFromEnum(Cmd.unit_mega), t(app, .menu_unit_mega));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .auto), @backingInt(Cmd.unit_auto), t(app, .menu_unit_auto));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .kilo), @backingInt(Cmd.unit_kilo), t(app, .menu_unit_kilo));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.speed_unit == .mega), @backingInt(Cmd.unit_mega), t(app, .menu_unit_mega));
         _ = w.AppendMenuW(unit_menu, w.MF_SEPARATOR, 0, null);
-        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(!st.unit_byte), @intFromEnum(Cmd.unit_bits), t(app, .menu_unit_bits));
-        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(st.speed_short_mode), @intFromEnum(Cmd.unit_short), t(app, .menu_unit_short));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(!st.unit_byte), @backingInt(Cmd.unit_bits), t(app, .menu_unit_bits));
+        _ = w.AppendMenuW(unit_menu, w.MF_STRING | check(st.speed_short_mode), @backingInt(Cmd.unit_short), t(app, .menu_unit_short));
         _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(unit_menu), t(app, .menu_units));
 
         const theme_menu = w.CreatePopupMenu() orelse return;
-        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .system), @intFromEnum(Cmd.theme_system), t(app, .menu_theme_system));
-        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .dark), @intFromEnum(Cmd.theme_dark), t(app, .menu_theme_dark));
-        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .light), @intFromEnum(Cmd.theme_light), t(app, .menu_theme_light));
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .system), @backingInt(Cmd.theme_system), t(app, .menu_theme_system));
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .dark), @backingInt(Cmd.theme_dark), t(app, .menu_theme_dark));
+        _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.theme == .light), @backingInt(Cmd.theme_light), t(app, .menu_theme_light));
         _ = w.AppendMenuW(theme_menu, w.MF_SEPARATOR, 0, null);
         for (Cmd.opacity_steps, 0..) |pct, n| {
             var lb: [16]u16 = undefined;
@@ -664,19 +770,20 @@ pub const App = struct {
             _ = w.AppendMenuW(theme_menu, w.MF_STRING | w.MFT_RADIOCHECK | check(st.transparency == pct), Cmd.opacity_base + n, utf16z(&lb, label));
         }
         _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(theme_menu), t(app, .menu_theme));
+        if (app.pluginMenu()) |pm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(pm), t(app, .menu_plugins));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
 
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @intFromEnum(Cmd.always_on_top), t(app, .menu_always_on_top));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.snap_to_edges), @intFromEnum(Cmd.snap_edges), t(app, .menu_snap_to_edges));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.edge_auto_hide) | (if (st.mouse_penetrate) w.MF_GRAYED else 0), @intFromEnum(Cmd.edge_hide), t(app, .menu_edge_auto_hide));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.lock_window_pos), @intFromEnum(Cmd.lock_position), t(app, .menu_lock_position));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.mouse_penetrate), @intFromEnum(Cmd.click_through), t(app, .menu_click_through));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.hide_when_fullscreen), @intFromEnum(Cmd.hide_fullscreen), t(app, .menu_hide_when_fullscreen));
-        _ = w.AppendMenuW(menu, w.MF_STRING | check(platform.autostartEnabled()), @intFromEnum(Cmd.autostart), t(app, .menu_autostart));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @backingInt(Cmd.always_on_top), t(app, .menu_always_on_top));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.snap_to_edges), @backingInt(Cmd.snap_edges), t(app, .menu_snap_to_edges));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.edge_auto_hide) | (if (st.mouse_penetrate) w.MF_GRAYED else 0), @backingInt(Cmd.edge_hide), t(app, .menu_edge_auto_hide));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.lock_window_pos), @backingInt(Cmd.lock_position), t(app, .menu_lock_position));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.mouse_penetrate), @backingInt(Cmd.click_through), t(app, .menu_click_through));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.hide_when_fullscreen), @backingInt(Cmd.hide_fullscreen), t(app, .menu_hide_when_fullscreen));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(platform.autostartEnabled()), @backingInt(Cmd.autostart), t(app, .menu_autostart));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
-        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.toggle_window), t(app, if (st.hide_main_window) .menu_show_window else .menu_hide_window));
-        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.open_dir), t(app, .menu_open_config_dir));
-        _ = w.AppendMenuW(menu, w.MF_STRING, @intFromEnum(Cmd.exit), t(app, .menu_exit));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.toggle_window), t(app, if (st.hide_main_window) .menu_show_window else .menu_hide_window));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.open_dir), t(app, .menu_open_config_dir));
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.exit), t(app, .menu_exit));
 
         var pt: w.POINT = .{};
         _ = w.GetCursorPos(&pt);
@@ -694,6 +801,149 @@ pub const App = struct {
         return if (on) w.MF_CHECKED else 0;
     }
 
+    /// The Plugins submenu: per plugin, its items (shown or not), its own
+    /// commands, options, about and disable.
+    pub fn pluginMenu(app: *App) ?w.HMENU {
+        const p = app.plugins orelse return null;
+        const lang = app.lang;
+        const menu = w.CreatePopupMenu() orelse return null;
+        var item_index: usize = 0;
+        for (p.mgr.plugins.items, 0..) |*pl, pi| {
+            if (pi >= Cmd.max_plugins) break;
+            const sub = w.CreatePopupMenu() orelse break;
+            for (pl.items.items) |it| {
+                defer item_index += 1;
+                if (!pl.active()) continue;
+                var wb: [200]u16 = undefined;
+                const shown = !app.settings.plugin_hidden_items.contains(it.id);
+                _ = w.AppendMenuW(sub, w.MF_STRING | check(shown), Cmd.plugin_item_base + item_index, utf16z(&wb, it.name));
+            }
+            if (pl.active()) {
+                const n = p.mgr.commandCount(pi);
+                if (n > 0) _ = w.AppendMenuW(sub, w.MF_SEPARATOR, 0, null);
+                for (0..n) |ci| {
+                    var nb: [128]u16 = undefined;
+                    const name = p.mgr.commandName(pi, ci, nb[0 .. nb.len - 1]) orelse continue;
+                    nb[name.len] = 0;
+                    _ = w.AppendMenuW(sub, w.MF_STRING | check(p.mgr.commandChecked(pi, ci)), Cmd.plugin_cmd_base + pi * 32 + ci, @ptrCast(&nb));
+                }
+                _ = w.AppendMenuW(sub, w.MF_SEPARATOR, 0, null);
+                _ = w.AppendMenuW(sub, w.MF_STRING, Cmd.plugin_options_base + pi, i18n.get(lang, .plugin_options));
+            } else if (pl.items.items.len > 0) {
+                _ = w.AppendMenuW(sub, w.MF_SEPARATOR, 0, null);
+            }
+            _ = w.AppendMenuW(sub, w.MF_STRING, Cmd.plugin_about_base + pi, i18n.get(lang, .plugin_about));
+            const disabled = pl.state == .disabled;
+            _ = w.AppendMenuW(sub, w.MF_STRING, Cmd.plugin_toggle_base + pi, i18n.get(lang, if (disabled) .plugin_enable else .plugin_disable));
+
+            var label: [300]u8 = undefined;
+            const suffix: []const u8 = switch (pl.state) {
+                .loaded => "",
+                .disabled => i18n.utf8(lang, .plugin_state_disabled),
+                .faulted => i18n.utf8(lang, .plugin_state_faulted),
+                else => i18n.utf8(lang, .plugin_state_failed),
+            };
+            const text = std.fmt.bufPrint(&label, "{s}{s}", .{ pl.name(), suffix }) catch pl.name();
+            var tb: [300]u16 = undefined;
+            _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(sub), utf16z(&tb, text));
+        }
+        if (p.mgr.plugins.items.len == 0) {
+            _ = w.AppendMenuW(menu, w.MF_STRING | w.MF_GRAYED, 0, i18n.get(lang, .plugin_none));
+        }
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+        _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.open_plugin_dir), i18n.get(lang, .plugin_open_dir));
+        return menu;
+    }
+
+    /// Returns true if `id` was a plugin command.
+    fn runPluginCommand(app: *App, id: u16) bool {
+        const p = app.plugins orelse return false;
+        const n_plugins = p.mgr.plugins.items.len;
+        if (id >= Cmd.plugin_item_base and id < Cmd.plugin_cmd_base) {
+            var index: usize = id - Cmd.plugin_item_base;
+            for (p.mgr.plugins.items) |pl| {
+                if (index < pl.items.items.len) {
+                    const item_id = pl.items.items[index].id;
+                    const st = &app.settings.plugin_hidden_items;
+                    _ = st.setContained(item_id, !st.contains(item_id));
+                    p.refreshShown(st.slice());
+                    app.plugin_rows = p.rowCount();
+                    app.saveSettings();
+                    app.relayout();
+                    return true;
+                }
+                index -= pl.items.items.len;
+            }
+            return true;
+        }
+        if (id >= Cmd.plugin_cmd_base and id < Cmd.plugin_cmd_base + Cmd.max_plugins * 32) {
+            const off = id - Cmd.plugin_cmd_base;
+            if (off / 32 < n_plugins) p.mgr.runCommand(off / 32, off % 32, @ptrCast(app.hwnd));
+            app.redraw();
+            return true;
+        }
+        if (id >= Cmd.plugin_options_base and id < Cmd.plugin_options_base + Cmd.max_plugins) {
+            const pi = id - Cmd.plugin_options_base;
+            if (pi < n_plugins) {
+                if (p.mgr.showOptions(pi, @ptrCast(app.menu_owner orelse app.hwnd)) == null) {
+                    _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .plugin_no_options), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+                }
+                app.redraw();
+            }
+            return true;
+        }
+        if (id >= Cmd.plugin_about_base and id < Cmd.plugin_about_base + Cmd.max_plugins) {
+            const pi = id - Cmd.plugin_about_base;
+            if (pi < n_plugins) app.showPluginInfo(&p.mgr.plugins.items[pi]);
+            return true;
+        }
+        if (id >= Cmd.plugin_toggle_base and id < Cmd.plugin_toggle_base + Cmd.max_plugins) {
+            const pi = id - Cmd.plugin_toggle_base;
+            if (pi < n_plugins) {
+                const pl = &p.mgr.plugins.items[pi];
+                const st = &app.settings.plugin_disabled;
+                _ = st.setContained(pl.file_name, !st.contains(pl.file_name));
+                app.saveSettings();
+                _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .plugin_restart_hint), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn showPluginInfo(app: *App, pl: *const core.plugin_host.Plugin) void {
+        var buf: [2048]u8 = undefined;
+        var wr: std.Io.Writer = .fixed(&buf);
+        const lang = app.lang;
+        wr.print("{s}\n", .{pl.name()}) catch {};
+        const desc = pl.infoText(.description);
+        if (desc.len > 0) wr.print("{s}\n", .{desc}) catch {};
+        wr.writeAll("\n") catch {};
+        const fields = [_]struct { i18n.Id, core.plugin_abi.InfoIndex }{
+            .{ .plugin_author, .author },
+            .{ .plugin_version, .version },
+            .{ .plugin_copyright, .copyright },
+            .{ .plugin_url, .url },
+        };
+        inline for (fields) |f| {
+            const v = pl.infoText(f[1]);
+            if (v.len > 0) wr.print("{s}: {s}\n", .{ i18n.utf8(lang, f[0]), v }) catch {};
+        }
+        wr.print("{s}: {s}\n", .{ i18n.utf8(lang, .plugin_file), pl.file_name }) catch {};
+        const status: []const u8 = switch (pl.state) {
+            .loaded => i18n.utf8(lang, .plugin_status_ok),
+            .disabled => i18n.utf8(lang, .plugin_state_disabled),
+            .load_failed => if (pl.os_error == 193) i18n.utf8(lang, .plugin_status_not_x64) else i18n.utf8(lang, .plugin_state_failed),
+            .no_entry_point, .no_instance => i18n.utf8(lang, .plugin_status_no_entry),
+            .unsupported_version => i18n.utf8(lang, .plugin_status_version),
+            .faulted => i18n.utf8(lang, .plugin_status_crashed),
+        };
+        wr.print("{s}: {s}", .{ i18n.utf8(lang, .plugin_status), status }) catch {};
+        if (pl.state == .load_failed and pl.os_error != 193) wr.print(" ({d})", .{pl.os_error}) catch {};
+        if (pl.state == .faulted) wr.print(" ({s}, 0x{X:0>8})", .{ pl.fault_in, pl.fault_code }) catch {};
+        app.messageBox(.menu_plugins, wr.buffered());
+    }
+
     fn toggle(app: *App, field: *bool) void {
         field.* = !field.*;
         app.settingsChanged();
@@ -706,11 +956,12 @@ pub const App = struct {
             st.connection_name.set(conn_names[id - Cmd.conn_base]);
             return app.settingsChanged();
         }
+        if (app.runPluginCommand(id)) return;
         if (id >= Cmd.opacity_base and id - Cmd.opacity_base < Cmd.opacity_steps.len) {
             st.transparency = Cmd.opacity_steps[id - Cmd.opacity_base];
             return app.settingsChanged();
         }
-        switch (@as(Cmd, @enumFromInt(id))) {
+        switch (@as(Cmd, @fromBackingInt(@intCast(id)))) {
             .conn_auto => {
                 st.auto_select = true;
                 app.settingsChanged();
@@ -787,12 +1038,18 @@ pub const App = struct {
                 var buf: [1024]u16 = undefined;
                 _ = w.ShellExecuteW(null, L("open"), utf16z(&buf, app.dir_path), null, null, w.SW_SHOWNORMAL);
             },
+            .open_plugin_dir => if (app.plugins) |p| {
+                _ = w.CreateDirectoryW(p.dir, null);
+                _ = w.ShellExecuteW(null, L("open"), p.dir, null, null, w.SW_SHOWNORMAL);
+            },
             .exit => _ = w.DestroyWindow(app.hwnd.?),
             _ => {},
         }
     }
 
     fn settingsChanged(app: *App) void {
+        app.updatePluginValues();
+        if (app.plugins) |p| p.sendSettings();
         app.saveSettings();
         app.redraw();
         app.updateTrayTip();
@@ -977,7 +1234,7 @@ pub const App = struct {
         if (app.history_win) |hw| hw.close();
         if (app.menu_owner) |o| _ = w.DestroyWindow(o);
         app.menu_owner = null;
-        inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @intFromEnum(@field(Timer, name)));
+        inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @backingInt(@field(Timer, name)));
         app.removeTray();
         app.saveSettings();
         app.saveHistory();
@@ -986,11 +1243,11 @@ pub const App = struct {
 
     fn handle(app: *App, msg: u32, wp: w.WPARAM, lp: w.LPARAM) ?w.LRESULT {
         switch (msg) {
-            w.WM_TIMER => switch (@as(Timer, @enumFromInt(wp))) {
+            w.WM_TIMER => switch (@as(Timer, @fromBackingInt(@intCast(wp)))) {
                 .sample => app.sample(),
                 .animate => app.stepAnim(),
                 .hide_delay => {
-                    _ = w.KillTimer(app.hwnd.?, @intFromEnum(Timer.hide_delay));
+                    _ = w.KillTimer(app.hwnd.?, @backingInt(Timer.hide_delay));
                     app.collapse();
                 },
                 .housekeeping => app.housekeeping(),
@@ -1009,7 +1266,7 @@ pub const App = struct {
             // when the button is released.
             w.WM_CAPTURECHANGED => {},
             w.WM_LBUTTONDBLCLK => app.onDoubleClick(),
-            w.WM_RBUTTONUP => app.showMenu(),
+            w.WM_RBUTTONUP => if (!app.pluginMouse(.right_click)) app.showMenu(),
             WM_TRAY => app.onTray(lp),
             WM_SHOW_EXISTING => {
                 app.settings.hide_main_window = false;

@@ -20,7 +20,7 @@ pub const Weekday = enum(u3) {
 
     pub fn of(d: Date) Weekday {
         // Day 0 of `toDays` is 1970-01-01, a Thursday.
-        return @enumFromInt(@mod(d.toDays() + 3, 7));
+        return @fromBackingInt(@intCast(@mod(d.toDays() + 3, 7)));
     }
 };
 
@@ -94,7 +94,7 @@ pub const MonthView = struct {
 
 pub fn monthView(h: *const History, m: Month, week_start: Weekday, today: Date) MonthView {
     const first = m.first();
-    const lead: i32 = @mod(@as(i32, @intFromEnum(Weekday.of(first))) - @intFromEnum(week_start), 7);
+    const lead: i32 = @mod(@as(i32, @backingInt(Weekday.of(first))) - @backingInt(week_start), 7);
     const dim: i32 = history.daysInMonth(m.year, m.month);
     const rows: u8 = @intCast(@divTrunc(lead + dim + 6, 7));
 

@@ -767,7 +767,7 @@ const Canvas = struct {
         const today = hw.today();
 
         for (0..7) |col| {
-            const wd: cal.Weekday = @enumFromInt((@as(u4, @intFromEnum(hw.week_start)) + col) % 7);
+            const wd: cal.Weekday = @fromBackingInt(@intCast((@as(u4, @backingInt(hw.week_start)) + col) % 7));
             const cr = c.geo.cell(v.rows, 0, col);
             const weekend = wd == .saturday or wd == .sunday;
             c.text(weekdayName(c.lang(), wd), hw.small_font, .{ .x = cr.x, .y = c.geo.weekdays.y, .w = cr.w, .h = c.geo.weekdays.h }, if (weekend) c.col.faint else c.col.dim, .center);
@@ -955,8 +955,8 @@ const weekday_en = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun
 
 pub fn weekdayName(lang: i18n.Lang, d: cal.Weekday) []const u8 {
     return switch (lang) {
-        .zh => weekday_zh[@intFromEnum(d)],
-        .en => weekday_en[@intFromEnum(d)],
+        .zh => weekday_zh[@backingInt(d)],
+        .en => weekday_en[@backingInt(d)],
     };
 }
 
@@ -992,8 +992,8 @@ fn shortDay(buf: []u8, lang: i18n.Lang, d: Date) []const u8 {
 pub fn dayTitle(buf: []u8, lang: i18n.Lang, d: Date) []const u8 {
     const wd = cal.Weekday.of(d);
     return switch (lang) {
-        .zh => std.fmt.bufPrint(buf, "{d}年{d}月{d}日  星期{s}", .{ d.year, d.month, d.day, weekday_zh[@intFromEnum(wd)] }),
-        .en => std.fmt.bufPrint(buf, "{s}, {s} {d}, {d}", .{ weekday_en[@intFromEnum(wd)], month_names[d.month - 1][0..3], d.day, d.year }),
+        .zh => std.fmt.bufPrint(buf, "{d}年{d}月{d}日  星期{s}", .{ d.year, d.month, d.day, weekday_zh[@backingInt(wd)] }),
+        .en => std.fmt.bufPrint(buf, "{s}, {s} {d}, {d}", .{ weekday_en[@backingInt(wd)], month_names[d.month - 1][0..3], d.day, d.year }),
     } catch "";
 }
 
@@ -1010,7 +1010,7 @@ fn weekStart(lang: i18n.Lang) cal.Weekday {
     var buf: [4]u16 = undefined;
     const n = w.GetLocaleInfoEx(null, w.LOCALE_IFIRSTDAYOFWEEK, &buf, buf.len);
     // "0" is Monday ... "6" is Sunday, the same order as `Weekday`.
-    if (n >= 2 and buf[0] >= '0' and buf[0] <= '6') return @enumFromInt(buf[0] - '0');
+    if (n >= 2 and buf[0] >= '0' and buf[0] <= '6') return @fromBackingInt(@intCast(buf[0] - '0'));
     return .monday;
 }
 
