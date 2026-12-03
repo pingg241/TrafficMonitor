@@ -536,9 +536,11 @@ pub const App = struct {
         if (app.plugins) |p| {
             frame.rows = p.frameRows();
             frame.custom = p.customDraw();
-            // A plugin that crashed loses its rows: shrink the window.
+            // A plugin that crashed loses its rows: items that were past
+            // the row limit take its place, and the window is resized.
             if (frame.rows.len != app.plugin_rows) {
-                app.plugin_rows = frame.rows.len;
+                p.refreshShown(app.settings.plugin_hidden_items.slice());
+                app.plugin_rows = p.rowCount();
                 return app.relayout();
             }
         }

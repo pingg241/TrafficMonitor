@@ -71,6 +71,9 @@ pub const Smoke = struct {
             // Hide one of its items and show it again.
             // Counted right before and after, with no drawing in between:
             // drawing can switch off a crashing plugin and drop its rows.
+            // Rebuilt first: crashed plugins' rows give way to items that
+            // were past the row limit.
+            p.refreshShown(app.settings.plugin_hidden_items.slice());
             const before = p.rowCount();
             _ = app.settings.plugin_hidden_items.setContained("tm_test.host", true);
             p.refreshShown(app.settings.plugin_hidden_items.slice());
@@ -184,11 +187,16 @@ pub const Smoke = struct {
         // One row is lower than two.
         if (tb.arrange == .two_rows) {
             const h2 = tb.size[1];
+            const was = tb.mode;
             app.settings.tbar_horizontal_arrange = true;
-            tb.rebuild();
+            tb.settingsChanged();
             s.check(tb.size[1] < h2, "one row is lower ({d} < {d})", .{ tb.size[1], h2 });
+            // A small screen may have no room for one long row: then it
+            // floats, and goes back in once two rows are chosen again.
+            if (tb.mode == .floating) log.info("one row: floating ({t})", .{tb.float_reason});
             app.settings.tbar_horizontal_arrange = false;
-            tb.rebuild();
+            tb.settingsChanged();
+            if (was != .floating) s.check(tb.mode == was, "back in the taskbar with two rows ({t}, {t})", .{ tb.mode, tb.float_reason });
         }
         // Every theme, and the menu.
         tb.redraw();
