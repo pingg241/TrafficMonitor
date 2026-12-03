@@ -1,0 +1,299 @@
+//! User settings and their mapping to config.ini.
+//!
+//! Every field of `Settings` must have an entry in `keys`; this is checked
+//! at compile time, and loading/saving is generated from that table, so a
+//! new setting cannot be forgotten in one of the two directions. Keys that
+//! existed in the C++ version keep their old section and name so existing
+//! config files carry over.
+
+const std = @import("std");
+const Ini = @import("ini.zig").Ini;
+const SpeedUnit = @import("units.zig").SpeedUnit;
+
+pub fn FixedString(comptime n: usize) type {
+    return struct {
+        const Self = @This();
+        buf: [n]u8 = undefined,
+        len: usize = 0,
+
+        pub fn init(s: []const u8) Self {
+            var r: Self = .{};
+            r.set(s);
+            return r;
+        }
+
+        /// Stores `s`, truncated at a UTF-8 boundary if it is too long.
+        pub fn set(r: *Self, s: []const u8) void {
+            var len = @min(s.len, n);
+            while (len > 0 and len < s.len and (s[len] & 0xC0) == 0x80) len -= 1;
+            @memcpy(r.buf[0..len], s[0..len]);
+            r.len = len;
+        }
+
+        pub fn slice(r: *const Self) []const u8 {
+            return r.buf[0..r.len];
+        }
+    };
+}
+
+pub const Theme = enum(u8) { system = 0, dark = 1, light = 2 };
+
+/// Matches the old `double_click_action` values.
+pub const DoubleClick = enum(u8) {
+    connection_info = 0,
+    history = 1,
+    toggle_details = 2,
+    options = 3,
+    task_manager = 4,
+    run_program = 5,
+    change_skin = 6,
+    none = 7,
+};
+
+/// Matches the old `memory_display` values.
+pub const MemoryDisplay = enum(u8) { percent = 0, used = 1, available = 2 };
+
+pub const Edge = enum(u8) { none = 0, left = 1, right = 2, top = 3, bottom = 4 };
+
+pub const Settings = struct {
+    // Window
+    transparency: u8 = 95,
+    always_on_top: bool = true,
+    lock_window_pos: bool = false,
+    mouse_penetrate: bool = false,
+    position_x: i32 = std.math.minInt(i32),
+    position_y: i32 = std.math.minInt(i32),
+    hide_main_window: bool = false,
+    allow_out_of_border: bool = false,
+    hide_when_fullscreen: bool = true,
+    show_notify_icon: bool = true,
+    show_tool_tip: bool = true,
+    double_click_action: DoubleClick = .toggle_details,
+    double_click_exe: FixedString(260) = .{},
+
+    // Content
+    show_details: bool = false,
+    swap_up_down: bool = false,
+    memory_display: MemoryDisplay = .percent,
+
+    // Units
+    unit_byte: bool = true,
+    speed_unit: SpeedUnit = .auto,
+    speed_short_mode: bool = false,
+    separate_value_unit_with_space: bool = true,
+    hide_unit: bool = false,
+    hide_percent: bool = false,
+
+    // Sampling
+    monitor_time_span: u32 = 1000,
+
+    // Connection
+    auto_select: bool = true,
+    select_all: bool = false,
+    connection_name: FixedString(256) = .{},
+
+    // New in the Zig version
+    theme: Theme = .system,
+    show_graph: bool = true,
+    edge_auto_hide: bool = true,
+    docked_edge: Edge = .none,
+    snap_to_edges: bool = true,
+
+    pub const Key = struct { section: []const u8, name: []const u8 };
+
+    pub const keys = .{
+        .transparency = Key{ .section = "config", .name = "transparency" },
+        .always_on_top = Key{ .section = "config", .name = "always_on_top" },
+        .lock_window_pos = Key{ .section = "config", .name = "lock_window_pos" },
+        .mouse_penetrate = Key{ .section = "config", .name = "mouse_penetrate" },
+        .position_x = Key{ .section = "config", .name = "position_x" },
+        .position_y = Key{ .section = "config", .name = "position_y" },
+        .hide_main_window = Key{ .section = "config", .name = "hide_main_window" },
+        .allow_out_of_border = Key{ .section = "config", .name = "alow_out_of_border" },
+        .hide_when_fullscreen = Key{ .section = "config", .name = "hide_main_wnd_when_fullscreen" },
+        .show_notify_icon = Key{ .section = "config", .name = "show_notify_icon" },
+        .show_tool_tip = Key{ .section = "config", .name = "show_tool_tip" },
+        .double_click_action = Key{ .section = "config", .name = "double_click_action" },
+        .double_click_exe = Key{ .section = "config", .name = "double_click_exe" },
+        .show_details = Key{ .section = "config", .name = "show_cpu_memory" },
+        .swap_up_down = Key{ .section = "config", .name = "swap_up_down" },
+        .memory_display = Key{ .section = "config", .name = "memory_display" },
+        .unit_byte = Key{ .section = "config", .name = "unit_byte" },
+        .speed_unit = Key{ .section = "config", .name = "speed_unit" },
+        .speed_short_mode = Key{ .section = "config", .name = "speed_short_mode" },
+        .separate_value_unit_with_space = Key{ .section = "config", .name = "separate_value_unit_with_space" },
+        .hide_unit = Key{ .section = "config", .name = "hide_unit" },
+        .hide_percent = Key{ .section = "config", .name = "hide_percent" },
+        .monitor_time_span = Key{ .section = "general", .name = "monitor_time_span" },
+        .auto_select = Key{ .section = "connection", .name = "auto_select" },
+        .select_all = Key{ .section = "connection", .name = "select_all" },
+        .connection_name = Key{ .section = "connection", .name = "connection_name" },
+        .theme = Key{ .section = "zig", .name = "theme" },
+        .show_graph = Key{ .section = "zig", .name = "show_graph" },
+        .edge_auto_hide = Key{ .section = "zig", .name = "edge_auto_hide" },
+        .docked_edge = Key{ .section = "zig", .name = "docked_edge" },
+        .snap_to_edges = Key{ .section = "zig", .name = "snap_to_edges" },
+    };
+
+    comptime {
+        // Every field needs a key, and every key a field.
+        for (@typeInfo(Settings).@"struct".field_names) |name| {
+            if (!@hasField(@TypeOf(keys), name)) @compileError("settings field '" ++ name ++ "' has no config.ini key");
+        }
+        for (@typeInfo(@TypeOf(keys)).@"struct".field_names) |name| {
+            if (!@hasField(Settings, name)) @compileError("config.ini key for unknown field '" ++ name ++ "'");
+        }
+    }
+
+    /// Reads every known key; missing or malformed values keep their
+    /// defaults. Values are clamped into sensible ranges afterwards.
+    pub fn load(ini: *const Ini) Settings {
+        var s: Settings = .{};
+        inline for (@typeInfo(Settings).@"struct".field_names) |name| {
+            const key: Key = @field(keys, name);
+            if (ini.get(key.section, key.name)) |text| {
+                if (parseValue(@FieldType(Settings, name), text)) |v| @field(s, name) = v;
+            }
+        }
+        s.normalize();
+        return s;
+    }
+
+    pub fn save(s: *const Settings, ini: *Ini) error{OutOfMemory}!void {
+        inline for (@typeInfo(Settings).@"struct".field_names) |name| {
+            const key: Key = @field(keys, name);
+            var buf: [300]u8 = undefined;
+            try ini.set(key.section, key.name, formatValue(@FieldType(Settings, name), @field(s, name), &buf));
+        }
+    }
+
+    pub fn normalize(s: *Settings) void {
+        s.transparency = std.math.clamp(s.transparency, 20, 100);
+        s.monitor_time_span = std.math.clamp(s.monitor_time_span, 200, 10_000);
+        // "All connections" used to sum duplicated filter rows; it now means
+        // the same as automatic selection.
+        if (s.select_all) {
+            s.auto_select = true;
+            s.select_all = false;
+        }
+        if (!s.auto_select and s.connection_name.len == 0) s.auto_select = true;
+    }
+};
+
+fn parseValue(comptime T: type, text: []const u8) ?T {
+    switch (@typeInfo(T)) {
+        .bool => {
+            if (std.ascii.eqlIgnoreCase(text, "true") or std.mem.eql(u8, text, "1")) return true;
+            if (std.ascii.eqlIgnoreCase(text, "false") or std.mem.eql(u8, text, "0")) return false;
+            return null;
+        },
+        .int => {
+            // Old versions sometimes wrote larger types; parse wide, then
+            // clamp into the field's range instead of rejecting.
+            const wide = std.fmt.parseInt(i64, text, 10) catch return null;
+            return std.math.cast(T, wide) orelse
+                if (wide < 0) std.math.minInt(T) else std.math.maxInt(T);
+        },
+        .@"enum" => |info| {
+            if (std.fmt.parseInt(info.tag_type, text, 10)) |n| {
+                return std.enums.fromInt(T, n);
+            } else |_| {
+                return std.meta.stringToEnum(T, text);
+            }
+        },
+        .@"struct" => {
+            if (@hasDecl(T, "init")) return T.init(text);
+            @compileError("unsupported settings type " ++ @typeName(T));
+        },
+        else => @compileError("unsupported settings type " ++ @typeName(T)),
+    }
+}
+
+fn formatValue(comptime T: type, v: T, buf: []u8) []const u8 {
+    return switch (@typeInfo(T)) {
+        .bool => if (v) "true" else "false",
+        .int => std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable,
+        .@"enum" => std.fmt.bufPrint(buf, "{d}", .{@intFromEnum(v)}) catch unreachable,
+        .@"struct" => v.slice(),
+        else => @compileError("unsupported settings type " ++ @typeName(T)),
+    };
+}
+
+const testing = std.testing;
+
+test "old config.ini values are picked up" {
+    var ini = try Ini.parse(testing.allocator,
+        \\[config]
+        \\transparency = 80
+        \\always_on_top = false
+        \\speed_unit = 2
+        \\unit_byte = false
+        \\double_click_action = 4
+        \\[connection]
+        \\auto_select = false
+        \\connection_name = Realtek PCIe GbE Family Controller
+        \\[general]
+        \\monitor_time_span = 50
+    );
+    defer ini.deinit();
+    const s = Settings.load(&ini);
+    try testing.expectEqual(@as(u8, 80), s.transparency);
+    try testing.expectEqual(false, s.always_on_top);
+    try testing.expectEqual(SpeedUnit.mega, s.speed_unit);
+    try testing.expectEqual(false, s.unit_byte);
+    try testing.expectEqual(DoubleClick.task_manager, s.double_click_action);
+    try testing.expectEqual(false, s.auto_select);
+    try testing.expectEqualStrings("Realtek PCIe GbE Family Controller", s.connection_name.slice());
+    // Clamped from 50.
+    try testing.expectEqual(@as(u32, 200), s.monitor_time_span);
+}
+
+test "bad values fall back to defaults" {
+    var ini = try Ini.parse(testing.allocator,
+        \\[config]
+        \\transparency = abc
+        \\always_on_top = maybe
+        \\speed_unit = 9
+        \\position_x = -99999999999
+    );
+    defer ini.deinit();
+    const s = Settings.load(&ini);
+    const d: Settings = .{};
+    try testing.expectEqual(d.transparency, s.transparency);
+    try testing.expectEqual(d.always_on_top, s.always_on_top);
+    try testing.expectEqual(d.speed_unit, s.speed_unit);
+    try testing.expectEqual(@as(i32, std.math.minInt(i32)), s.position_x);
+}
+
+test "select_all is folded into automatic selection" {
+    var ini = try Ini.parse(testing.allocator, "[connection]\nauto_select = false\nselect_all = true\n");
+    defer ini.deinit();
+    const s = Settings.load(&ini);
+    try testing.expect(s.auto_select);
+    try testing.expect(!s.select_all);
+}
+
+test "save then load round-trips and keeps foreign keys" {
+    var ini = try Ini.parse(testing.allocator, "[task_bar]\ntask_bar_back_color = 123\n");
+    defer ini.deinit();
+    var s: Settings = .{};
+    s.transparency = 70;
+    s.theme = .light;
+    s.auto_select = false;
+    s.connection_name = .init("以太网");
+    s.position_x = -1200;
+    try s.save(&ini);
+
+    const back = Settings.load(&ini);
+    try testing.expectEqual(@as(u8, 70), back.transparency);
+    try testing.expectEqual(Theme.light, back.theme);
+    try testing.expectEqualStrings("以太网", back.connection_name.slice());
+    try testing.expectEqual(@as(i32, -1200), back.position_x);
+    try testing.expectEqualStrings("123", ini.get("task_bar", "task_bar_back_color").?);
+}
+
+test "fixed strings truncate on a UTF-8 boundary" {
+    const S = FixedString(4);
+    const s = S.init("a网b"); // 'a' + 3-byte char + 'b' = 5 bytes
+    try testing.expectEqualStrings("a网", s.slice());
+}
