@@ -21,6 +21,7 @@ const core_test_files = [_][]const u8{
     "src/core/guard.zig",
     "src/core/plugin_host.zig",
     "src/core/taskbar_layout.zig",
+    "src/core/sensor.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and
@@ -30,6 +31,8 @@ const win_test_files = [_][]const u8{
     "src/win/sys.zig",
     "src/win/history_window.zig",
     "src/win/plugins.zig",
+    "src/win/pawnio.zig",
+    "src/win/sensor_helper.zig",
 };
 
 pub fn build(b: *std.Build) void {
@@ -56,13 +59,16 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "core", .module = core }},
     });
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "kernel32" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "kernel32", "pdh" }) |lib|
             exe_mod.linkSystemLibrary(lib, .{});
         exe_mod.addWin32ResourceFile(.{ .file = b.path("res/app.rc") });
     }
     const exe = b.addExecutable(.{ .name = "TrafficMonitor", .root_module = exe_mod });
     exe.subsystem = .windows;
     b.installArtifact(exe);
+    // The signed PawnIO modules the temperature helper loads (bin\pawnio).
+    for ([_][]const u8{ "IntelMSR.bin", "AMDFamily17.bin", "Echo.bin", "COPYING", "README.md" }) |f|
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path(b.fmt("third_party/pawnio-modules/{s}", .{f})), .bin, b.fmt("pawnio/{s}", .{f})).step);
 
     // Self-test plugins (tests/plugins), built into bin/plugins. CI builds
     // the same sources with MSVC instead.
@@ -125,7 +131,7 @@ fn addModuleTest(
     const mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
     if (core) |c| mod.addImport("core", c) else addGuard(b, mod, target);
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "pdh" }) |lib|
             mod.linkSystemLibrary(lib, .{});
     }
     const t = b.addTest(.{

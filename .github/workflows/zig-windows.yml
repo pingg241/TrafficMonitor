@@ -186,6 +186,96 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+      # The temperature helper's pipe: only the user it belongs to may talk
+      # to it. Runs the fake helper (no driver needed) as the runner user,
+      # then asks for a reading as a second local user (must be refused)
+      # and as the runner (must get 42.5 °C).
+      - name: Sensor helper access
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $root = 'C:\tm-sensor'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Copy-Item out-release\bin\TrafficMonitor.exe $root
+          icacls $root /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+          $exe = Join-Path $root 'TrafficMonitor.exe'
+          $pw = 'Tm!' + [guid]::NewGuid().ToString('N').Substring(0, 16) + 'aA1'
+          net user tmprobe $pw /add | Out-Null
+          try {
+            $cred = New-Object System.Management.Automation.PSCredential('tmprobe', (ConvertTo-SecureString $pw -AsPlainText -Force))
+            # The first logon makes the profile, which can take a while.
+            Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -Credential $cred -LoadUserProfile -WorkingDirectory $root -Wait
+            $h = Start-Process $exe -ArgumentList '--sensor-helper', '--fake-sensor' -PassThru
+            Start-Sleep -Seconds 2
+            $other = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Credential $cred -WorkingDirectory $root -Wait -PassThru
+            $oc = $other.ExitCode
+            if ($oc -eq 5) { Write-Output "::notice title=sensor pipe::another user is refused (exit 5)" }
+            else { Write-Output ("::error title=sensor pipe::another user got exit {0} (0x{0:X8}), want 5 (refused)" -f $oc); $failed = $true }
+            $self = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Wait -PassThru -RedirectStandardError probe-self.log
+            $line = (Get-Content probe-self.log -ErrorAction SilentlyContinue) -join ' / '
+            if ($self.ExitCode -eq 0) { Write-Output "::notice title=sensor pipe::the owner gets a reading: $line" }
+            else { Write-Output "::error title=sensor pipe::the owner got exit $($self.ExitCode): $line"; $failed = $true }
+            if (-not $h.WaitForExit(30000)) { Write-Output "::error title=sensor pipe::fake helper did not exit when idle"; Stop-Process -Id $h.Id -Force; $failed = $true }
+          } finally {
+            net user tmprobe /delete | Out-Null
+          }
+          if ($failed) { exit 1 }
+
+      # The real thing: installs the PawnIO driver on this runner (a CI VM,
+      # never a user's machine), checks that it runs the bundled signed
+      # Echo module, then registers the helper task exactly as the menu
+      # does, starts it and asks it for the CPU temperature. A VM may not
+      # expose the thermal registers, so a refused CPU read is reported,
+      # not failed.
+      - name: CPU temperature through PawnIO
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          $bin = Resolve-Path out-release\bin
+          $exe = Join-Path $bin 'TrafficMonitor.exe'
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'
+          try {
+            Invoke-WebRequest -UseBasicParsing 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile PawnIO_setup.exe
+            $p = Start-Process .\PawnIO_setup.exe -ArgumentList '-install', '-silent' -Wait -PassThru
+            $ver = (Get-ItemProperty $key -ErrorAction SilentlyContinue).DisplayVersion
+            if ($ver) { Write-Output "::notice title=PawnIO::installed $ver (setup exit $($p.ExitCode))" }
+            else { Write-Output "::error title=PawnIO::not installed (setup exit $($p.ExitCode))"; exit 1 }
+          } catch {
+            Write-Output "::error title=PawnIO::download or setup failed: $_"; exit 1
+          }
+
+          $t = Start-Process $exe -ArgumentList '--pawnio-test' -Wait -PassThru -RedirectStandardError pawnio-test.log
+          $line = (Get-Content pawnio-test.log) -join ' / '
+          if ($t.ExitCode -eq 0) { Write-Output "::notice title=pawnio-test::$line" }
+          else { Write-Output "::error title=pawnio-test exit $($t.ExitCode)::$line"; $failed = $true }
+
+          $task = "TrafficMonitor\SensorHelper-$sid"
+          $r = Start-Process $exe -ArgumentList '--register-sensor-task', "`"$env:RUNNER_TEMP`"" -Wait -PassThru
+          schtasks /Query /TN $task | Out-Null
+          if ($r.ExitCode -eq 0 -and $LASTEXITCODE -eq 0) {
+            Write-Output "::notice title=sensor task::registered"
+            schtasks /Run /TN $task | Out-Null
+            $code = 2
+            for ($i = 0; $i -lt 20 -and $code -eq 2; $i++) {
+              Start-Sleep -Milliseconds 500
+              $pr = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Wait -PassThru -RedirectStandardError probe-real.log
+              $code = $pr.ExitCode
+            }
+            $line = (Get-Content probe-real.log -ErrorAction SilentlyContinue) -join ' / '
+            if ($code -eq 0) { Write-Output "::notice title=CPU temperature::read through the task's helper: $line" }
+            elseif ($code -eq 3) { Write-Output "::warning title=CPU temperature::the helper answered but could not read the CPU here: $line" }
+            else { Write-Output "::error title=CPU temperature::helper started by the task not reachable (exit $code): $line"; $failed = $true }
+            $u = Start-Process $exe -ArgumentList '--remove-sensor-task' -Wait -PassThru
+            schtasks /Query /TN $task 2>$null | Out-Null
+            if ($u.ExitCode -eq 0 -and $LASTEXITCODE -ne 0) { Write-Output "::notice title=sensor task::removed" }
+            else { Write-Output "::error title=sensor task::not removed (exit $($u.ExitCode))"; $failed = $true }
+          } else {
+            Write-Output "::error title=sensor task::not registered (exit $($r.ExitCode))"; $failed = $true
+          }
+          if ($failed) { exit 1 }
+
       # Faults in our own code are written to crash.log with a minidump.
       - name: Crash report
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -219,6 +309,8 @@ jobs:
             plugins-msvc/*.dll
             tests.log
             smoke-*.log
+            probe-*.log
+            pawnio-test.log
             ${{ runner.temp }}/smoke-*/crash.log
             ${{ runner.temp }}/smoke-*/TrafficMonitor.dmp
           if-no-files-found: warn

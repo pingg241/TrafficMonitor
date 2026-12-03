@@ -360,6 +360,7 @@ pub const SM_CXSMICON = 49;
 pub const SM_CYSMICON = 50;
 pub const MB_OK: u32 = 0;
 pub const MB_ICONINFORMATION: u32 = 0x40;
+pub const MB_ICONWARNING: u32 = 0x30;
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const USER_DEFAULT_SCREEN_DPI = 96;
@@ -370,6 +371,7 @@ pub const RRF_RT_REG_SZ: u32 = 0x00000002;
 pub const RRF_RT_REG_DWORD: u32 = 0x00000010;
 /// HKEY_CURRENT_USER is ((HKEY)(ULONG_PTR)((LONG)0x80000001)): sign-extended.
 pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(@as(usize, @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, 0x80000001)))))));
+pub const HKEY_LOCAL_MACHINE: HKEY = @ptrFromInt(@as(usize, @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, 0x80000002)))))));
 
 /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is ((DPI_AWARENESS_CONTEXT)-4).
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -4))));
@@ -667,6 +669,121 @@ pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 
+// --- Temperature helper: driver, named pipe, scheduled task, PDH ------------
+
+pub const GENERIC_READ: u32 = 0x80000000;
+pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_SHARE_WRITE: u32 = 0x2;
+pub const FILE_SHARE_DELETE: u32 = 0x4;
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+pub const PIPE_ACCESS_DUPLEX: u32 = 0x3;
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000;
+pub const PIPE_TYPE_MESSAGE: u32 = 0x4;
+pub const PIPE_READMODE_MESSAGE: u32 = 0x2;
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x8;
+pub const SECURITY_SQOS_PRESENT: u32 = 0x00100000;
+pub const SECURITY_IDENTIFICATION: u32 = 0x00010000;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_BROKEN_PIPE: u32 = 109;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub const ERROR_PIPE_BUSY: u32 = 231;
+pub const ERROR_MORE_DATA: u32 = 234;
+pub const ERROR_PIPE_CONNECTED: u32 = 535;
+pub const ERROR_IO_PENDING: u32 = 997;
+pub const WAIT_TIMEOUT: u32 = 258;
+pub const TOKEN_QUERY: u32 = 0x8;
+pub const TokenUser: u32 = 1;
+pub const TokenElevation: u32 = 20;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+pub const STARTF_USESHOWWINDOW: u32 = 0x1;
+pub const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+pub const SEE_MASK_NOASYNC: u32 = 0x100;
+pub const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
+pub const SDDL_REVISION_1: u32 = 1;
+pub const PDH_FMT_DOUBLE: u32 = 0x200;
+pub const PDH_MORE_DATA: u32 = 0x800007D2;
+pub const STILL_ACTIVE: u32 = 259;
+
+pub const OVERLAPPED = extern struct {
+    Internal: usize = 0,
+    InternalHigh: usize = 0,
+    Offset: u32 = 0,
+    OffsetHigh: u32 = 0,
+    hEvent: ?HANDLE = null,
+};
+
+pub const SECURITY_ATTRIBUTES = extern struct {
+    nLength: u32 = @sizeOf(SECURITY_ATTRIBUTES),
+    lpSecurityDescriptor: ?*anyopaque = null,
+    bInheritHandle: BOOL = FALSE,
+};
+
+pub const SHELLEXECUTEINFOW = extern struct {
+    cbSize: u32 = @sizeOf(SHELLEXECUTEINFOW),
+    fMask: u32 = 0,
+    hwnd: ?HWND = null,
+    lpVerb: ?LPCWSTR = null,
+    lpFile: ?LPCWSTR = null,
+    lpParameters: ?LPCWSTR = null,
+    lpDirectory: ?LPCWSTR = null,
+    nShow: i32 = 0,
+    hInstApp: ?HINSTANCE = null,
+    lpIDList: ?*anyopaque = null,
+    lpClass: ?LPCWSTR = null,
+    hkeyClass: ?HKEY = null,
+    dwHotKey: u32 = 0,
+    hIconOrMonitor: ?HANDLE = null,
+    hProcess: ?HANDLE = null,
+};
+
+pub const SID_AND_ATTRIBUTES = extern struct { Sid: *anyopaque, Attributes: u32 };
+
+pub const PDH_FMT_COUNTERVALUE_ITEM_W = extern struct {
+    szName: [*:0]u16,
+    CStatus: u32,
+    doubleValue: f64,
+};
+
+pub extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, len: u32, read: ?*u32, overlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileSizeEx(h: HANDLE, size: *i64) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DeleteFileW(name: LPCWSTR) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DeviceIoControl(h: HANDLE, code: u32, in: ?*const anyopaque, in_len: u32, out: ?*anyopaque, out_len: u32, returned: ?*u32, overlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateNamedPipeW(name: LPCWSTR, open_mode: u32, pipe_mode: u32, max_instances: u32, out_size: u32, in_size: u32, timeout: u32, sa: ?*SECURITY_ATTRIBUTES) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn ConnectNamedPipe(h: HANDLE, overlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DisconnectNamedPipe(h: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn SetNamedPipeHandleState(h: HANDLE, mode: ?*u32, max_count: ?*u32, timeout: ?*u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetNamedPipeServerProcessId(h: HANDLE, pid: *u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetNamedPipeClientProcessId(h: HANDLE, pid: *u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn TransactNamedPipe(h: HANDLE, in: [*]const u8, in_len: u32, out: [*]u8, out_len: u32, read: ?*u32, overlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateEventW(sa: ?*anyopaque, manual: BOOL, initial: BOOL, name: ?LPCWSTR) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn GetOverlappedResult(h: HANDLE, overlapped: *OVERLAPPED, transferred: *u32, wait: BOOL) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CancelIo(h: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn ResetEvent(h: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, name: [*]u16, size: *u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn LocalFree(mem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+pub extern "kernel32" fn GetCurrentThread() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn SetThreadAffinityMask(h: HANDLE, mask: usize) callconv(.winapi) usize;
+pub extern "kernel32" fn GetActiveProcessorCount(group: u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GetExitCodeProcess(h: HANDLE, code: *u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetSystemDirectoryW(buf: [*]u16, size: u32) callconv(.winapi) u32;
+pub extern "advapi32" fn OpenProcessToken(process: HANDLE, access: u32, token: *HANDLE) callconv(.winapi) BOOL;
+pub extern "advapi32" fn GetTokenInformation(token: HANDLE, class: u32, info: ?*anyopaque, len: u32, ret_len: *u32) callconv(.winapi) BOOL;
+pub extern "advapi32" fn ConvertSidToStringSidW(sid: *anyopaque, out: *?[*:0]u16) callconv(.winapi) BOOL;
+pub extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: LPCWSTR, revision: u32, sd: *?*anyopaque, size: ?*u32) callconv(.winapi) BOOL;
+pub extern "shell32" fn ShellExecuteExW(info: *SHELLEXECUTEINFOW) callconv(.winapi) BOOL;
+pub extern "pdh" fn PdhOpenQueryW(source: ?LPCWSTR, user: usize, query: *?*anyopaque) callconv(.winapi) u32;
+pub extern "pdh" fn PdhAddEnglishCounterW(query: *anyopaque, path: LPCWSTR, user: usize, counter: *?*anyopaque) callconv(.winapi) u32;
+pub extern "pdh" fn PdhCollectQueryData(query: *anyopaque) callconv(.winapi) u32;
+pub extern "pdh" fn PdhGetFormattedCounterArrayW(counter: *anyopaque, format: u32, size: *u32, count: *u32, items: ?[*]PDH_FMT_COUNTERVALUE_ITEM_W) callconv(.winapi) u32;
+pub extern "pdh" fn PdhCloseQuery(query: *anyopaque) callconv(.winapi) u32;
+
+/// CTL_CODE(type, function, METHOD_BUFFERED, FILE_ANY_ACCESS)
+pub fn ctlCode(device_type: u32, function: u32) u32 {
+    return (device_type << 16) | (function << 2);
+}
+
 pub const gdip = struct {
     pub const Status = i32;
     pub const Ok: Status = 0;
@@ -776,6 +893,12 @@ test "struct layouts match the SDK" {
     try std.testing.expectEqual(@as(usize, 152), @sizeOf(EXCEPTION_RECORD));
     // MINIDUMP_EXCEPTION_INFORMATION is declared with pack(4) in dbghelp.h.
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MINIDUMP_EXCEPTION_INFORMATION));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(OVERLAPPED));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(SECURITY_ATTRIBUTES));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(SHELLEXECUTEINFOW));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PDH_FMT_COUNTERVALUE_ITEM_W));
+    // PawnIO: IOCTL_PIO_LOAD_BINARY = CTL_CODE(41394, 0x821, ...)
+    try std.testing.expectEqual(@as(u32, 0xA1B22084), ctlCode(41394, 0x821));
     try std.testing.expectEqual(@as(u16, 0xFFFF), loword(@as(isize, -1)));
     try std.testing.expectEqual(@as(i32, -5), xParam(@as(LPARAM, 0x0000FFFB)));
     try std.testing.expectEqual(@as(usize, 0xFFFFFFFF80000001), @intFromPtr(HKEY_CURRENT_USER));

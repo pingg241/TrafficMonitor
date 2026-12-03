@@ -13,6 +13,7 @@ const smoke_mod = @import("smoke.zig");
 const history_window = @import("history_window.zig");
 const plugins_mod = @import("plugins.zig");
 const taskbar_mod = @import("taskbar.zig");
+const sensor_client = @import("sensor_client.zig");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -65,6 +66,11 @@ const Cmd = enum(u16) {
     taskbar_show,
     taskbar_on_left,
     taskbar_one_row,
+    temp_show,
+    temp_tip,
+    temp_get_driver,
+    temp_allow,
+    temp_remove,
     _,
 
     const opacity_base = 200;
@@ -142,10 +148,14 @@ pub const App = struct {
     taskbar: ?*taskbar_mod.Taskbar = null,
     /// Plugin rows the window is sized for.
     plugin_rows: usize = 0,
+    /// CPU temperature, while shown anywhere.
+    temps: ?*sensor_client.Temps = null,
+    last_temp_alert_ns: ?u64 = null,
+    temp_was_hot: bool = false,
 
     up_buf: [32]u8 = undefined,
     down_buf: [32]u8 = undefined,
-    cpu_buf: [16]u8 = undefined,
+    cpu_buf: [32]u8 = undefined,
     mem_buf: [32]u8 = undefined,
 
     pub fn init(gpa: Allocator, io: Io, opt: Options) !*App {
@@ -201,6 +211,7 @@ pub const App = struct {
         const gpa = app.gpa;
         if (app.taskbar) |tb| tb.destroy();
         app.taskbar = null;
+        app.stopTemps();
         if (app.plugins) |p| p.destroy();
         app.sampler.deinit(gpa);
         app.model.deinit(gpa);
@@ -416,6 +427,7 @@ pub const App = struct {
             .down = m.rx_rate,
             .cpu = m.cpu_percent,
             .memory = if (m.memory) |mem| mem.percent() else null,
+            .cpu_temp = app.cpuTemp(),
             .today_up = t.up_bytes,
             .today_down = t.down_bytes,
             .unit = app.unitOptions(),
@@ -438,6 +450,159 @@ pub const App = struct {
         @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
         t.szInfoTitle[tn] = 0;
         _ = w.Shell_NotifyIconW(w.NIM_MODIFY, &t);
+    }
+
+    // --- CPU temperature -------------------------------------------------------
+
+    /// The CPU temperature to show, or null ("--").
+    pub fn cpuTemp(app: *const App) ?f32 {
+        const t = app.temps orelse return null;
+        return t.celsius;
+    }
+
+    fn tempWanted(app: *const App) bool {
+        const st = &app.settings;
+        return st.cpuTempOn() or (st.show_taskbar_wnd and st.tbar_display_item & core.taskbar_layout.Builtin.cpu_temp.bit() != 0);
+    }
+
+    pub fn updateTemps(app: *App, now: u64) void {
+        if (!app.tempWanted()) return app.stopTemps();
+        const t = app.temps orelse blk: {
+            const t = app.gpa.create(sensor_client.Temps) catch return;
+            t.* = .init(if (app.smoke != null) .fake else .real);
+            app.temps = t;
+            break :blk t;
+        };
+        t.registered_exe = app.settings.sensor_task_exe.slice();
+        t.tick(now);
+        app.alertTemp(now);
+    }
+
+    pub fn stopTemps(app: *App) void {
+        const t = app.temps orelse return;
+        t.deinit();
+        app.gpa.destroy(t);
+        app.temps = null;
+    }
+
+    /// A tray balloon when the CPU gets hotter than the user's limit; again
+    /// only after it has cooled down and ten minutes have passed.
+    fn alertTemp(app: *App, now: u64) void {
+        const st = &app.settings;
+        const c = app.cpuTemp() orelse return;
+        const hot = c >= @as(f32, @floatFromInt(st.cpu_temp_tip_value));
+        defer app.temp_was_hot = hot;
+        if (!st.cpu_temp_tip_enable or !hot or app.temp_was_hot or !app.tray_added) return;
+        if (app.last_temp_alert_ns) |last| if (now -% last < 10 * 60 * std.time.ns_per_s) return;
+        app.last_temp_alert_ns = now;
+        var tb: [16]u8 = undefined;
+        var mb: [160]u8 = undefined;
+        const msg = fillIn(&mb, i18n.utf8(app.lang, .temp_alert), "{s}", core.sensor.format(&tb, c, false));
+        var t = app.tray;
+        t.uFlags = w.NIF_INFO;
+        t.dwInfoFlags = w.NIIF_INFO;
+        const n = std.unicode.wtf8ToWtf16Le(t.szInfo[0 .. t.szInfo.len - 1], msg) catch 0;
+        t.szInfo[n] = 0;
+        const title = i18n.get(app.lang, .temp_alert_title);
+        const tn = @min(title.len, t.szInfoTitle.len - 1);
+        @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
+        t.szInfoTitle[tn] = 0;
+        _ = w.Shell_NotifyIconW(w.NIM_MODIFY, &t);
+    }
+
+    /// The CPU temperature submenu: shown or not, the state of reading, and
+    /// the one-time steps to set it up (or take it away).
+    pub fn temperatureMenu(app: *App) ?w.HMENU {
+        const st = &app.settings;
+        const lang = app.lang;
+        const menu = w.CreatePopupMenu() orelse return null;
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.cpuTempOn()), @backingInt(Cmd.temp_show), i18n.get(lang, .temp_show));
+        var lb: [96]u8 = undefined;
+        var vb: [8]u8 = undefined;
+        const limit = std.fmt.bufPrint(&vb, "{d}", .{st.cpu_temp_tip_value}) catch "80";
+        var wb: [128]u16 = undefined;
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(st.cpu_temp_tip_enable), @backingInt(Cmd.temp_tip), utf16z(&wb, fillIn(&lb, i18n.utf8(lang, .temp_tip), "{d}", limit)));
+        _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+
+        // What is happening now, greyed out.
+        const state: sensor_client.State = if (app.temps) |t| t.state else .off;
+        var sb: [200]u8 = undefined;
+        var tb: [16]u8 = undefined;
+        const state_text: []const u8 = switch (state) {
+            .off => i18n.utf8(lang, .temp_state_off),
+            .no_driver => i18n.utf8(lang, .temp_state_no_driver),
+            .not_registered => i18n.utf8(lang, .temp_state_not_registered),
+            .moved => i18n.utf8(lang, .temp_state_moved),
+            .starting => i18n.utf8(lang, .temp_state_starting),
+            .ok => std.fmt.bufPrint(&sb, "{s}: {s}", .{ i18n.utf8(lang, .temp_state_ok), core.sensor.format(&tb, app.cpuTemp(), false) }) catch "",
+            .failed => std.fmt.bufPrint(&sb, "{s} ({t})", .{ i18n.utf8(lang, .temp_state_failed), app.temps.?.failure }) catch "",
+            .unreachable_helper => i18n.utf8(lang, .temp_state_unreachable),
+        };
+        var full: [300]u8 = undefined;
+        const acpi = state != .ok and app.temps != null and app.temps.?.source == .acpi;
+        const shown = if (acpi)
+            std.fmt.bufPrint(&full, "{s} · {s}{s}", .{ state_text, core.sensor.format(&tb, app.cpuTemp(), false), i18n.utf8(lang, .temp_state_acpi) }) catch state_text
+        else
+            state_text;
+        var stw: [300]u16 = undefined;
+        _ = w.AppendMenuW(menu, w.MF_STRING | w.MF_GRAYED, 0, utf16z(&stw, shown));
+
+        const installed = sensor_client.pawnioInstalled();
+        const registered = st.sensor_task_exe.slice().len > 0;
+        if (!installed) _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.temp_get_driver), i18n.get(lang, .temp_get_driver));
+        if (installed and (!registered or state == .moved or state == .not_registered)) {
+            _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.temp_allow), i18n.get(lang, if (state == .moved) .temp_allow_again else .temp_allow));
+        }
+        if (registered) _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.temp_remove), i18n.get(lang, .temp_remove));
+        return menu;
+    }
+
+    /// Registers the helper task (one UAC prompt) and turns the display on.
+    fn allowTemps(app: *App) void {
+        if (!sensor_client.pawnioInstalled()) {
+            _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .temp_no_driver_hint), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+            return;
+        }
+        switch (sensor_client.registerTask(app.gpa, app.dir_path)) {
+            .done => {
+                var exe_buf: [1024]u16 = undefined;
+                if (platform.exePath(&exe_buf)) |exe| {
+                    var u: [3100]u8 = undefined;
+                    const n = std.unicode.wtf16LeToWtf8(&u, exe);
+                    app.settings.sensor_task_exe.set(u[0..n]);
+                }
+                app.settings.hardware_monitor_item |= Settings.hw_cpu;
+                app.saveSettings();
+                // Start over, so the new task is used straight away.
+                app.stopTemps();
+                app.updateTemps(app.clock.nowNs());
+                app.relayout();
+                _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .temp_allowed), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+            },
+            .cancelled => {},
+            .failed => _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .temp_allow_failed), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONWARNING),
+        }
+    }
+
+    /// Removes the helper task (another UAC prompt).
+    fn removeTemps(app: *App) void {
+        app.stopTemps();
+        switch (sensor_client.unregisterTask(app.gpa)) {
+            .done => {
+                app.settings.sensor_task_exe.set("");
+                app.settings.hardware_monitor_item &= ~Settings.hw_cpu;
+                app.saveSettings();
+                app.relayout();
+                _ = w.MessageBoxW(app.hwnd, i18n.get(app.lang, .temp_removed), i18n.get(app.lang, .app_name), w.MB_OK | w.MB_ICONINFORMATION);
+            },
+            .cancelled => {},
+            .failed => {
+                // Gone already (or never there): forget it here too.
+                app.settings.sensor_task_exe.set("");
+                app.saveSettings();
+            },
+        }
+        app.updateTemps(app.clock.nowNs());
     }
 
     /// The plugin row under the cursor, if any.
@@ -486,6 +651,7 @@ pub const App = struct {
             app.saveHistory();
             app.last_history_save_ns = now;
         }
+        app.updateTemps(now);
         app.updatePluginValues();
         if (app.plugins) |p| p.sample();
         app.redraw();
@@ -523,6 +689,18 @@ pub const App = struct {
         };
         if (app.settings.show_details) {
             frame.cpu_text = if (m.cpu_percent) |p| units.formatPercent(&app.cpu_buf, p, app.settings.hide_percent) else "-";
+            if (app.settings.cpuTempOn()) {
+                // "23%  47°C" on the CPU meter.
+                var tb: [16]u8 = undefined;
+                const temp = core.sensor.format(&tb, app.cpuTemp(), false);
+                const n = frame.cpu_text.len;
+                if (n + 2 + temp.len <= app.cpu_buf.len) {
+                    std.mem.copyForwards(u8, app.cpu_buf[0..n], frame.cpu_text);
+                    @memcpy(app.cpu_buf[n..][0..2], "  ");
+                    @memcpy(app.cpu_buf[n + 2 ..][0..temp.len], temp);
+                    frame.cpu_text = app.cpu_buf[0 .. n + 2 + temp.len];
+                }
+            }
             frame.cpu_frac = (m.cpu_percent orelse 0) / 100;
             if (m.memory) |mem| {
                 frame.mem_frac = mem.percent() / 100;
@@ -825,6 +1003,7 @@ pub const App = struct {
         _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(theme_menu), t(app, .menu_theme));
         if (app.pluginMenu()) |pm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(pm), t(app, .menu_plugins));
         if (app.taskbarMenu()) |tm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(tm), t(app, .menu_taskbar));
+        if (app.temperatureMenu()) |tm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(tm), t(app, .menu_temperature));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
 
         _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @backingInt(Cmd.always_on_top), t(app, .menu_always_on_top));
@@ -862,7 +1041,7 @@ pub const App = struct {
         const lang = app.lang;
         _ = w.AppendMenuW(menu, w.MF_STRING | check(st.show_taskbar_wnd), @backingInt(Cmd.taskbar_show), i18n.get(lang, .menu_taskbar_show));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
-        const names = [_]i18n.Id{ .item_up, .item_down, .item_total, .item_cpu, .item_memory, .item_today };
+        const names = [_]i18n.Id{ .item_up, .item_down, .item_total, .item_cpu, .item_cpu_temp, .item_memory, .item_today };
         for (core.taskbar_layout.Builtin.order, names, 0..) |b, name, i| {
             _ = w.AppendMenuW(menu, w.MF_STRING | check(st.tbar_display_item & b.bit() != 0), Cmd.taskbar_builtin_base + i, i18n.get(lang, name));
         }
@@ -1127,6 +1306,16 @@ pub const App = struct {
                 app.settingsChanged();
             },
             .unit_short => app.toggle(&st.speed_short_mode),
+            .temp_show => {
+                st.hardware_monitor_item ^= Settings.hw_cpu;
+                app.saveSettings();
+                app.updateTemps(app.clock.nowNs());
+                app.relayout();
+            },
+            .temp_tip => app.toggle(&st.cpu_temp_tip_enable),
+            .temp_get_driver => sensor_client.openDriverPage(),
+            .temp_allow => app.allowTemps(),
+            .temp_remove => app.removeTemps(),
             .theme_system, .theme_dark, .theme_light => |c| {
                 st.theme = switch (c) {
                     .theme_dark => .dark,
@@ -1363,6 +1552,7 @@ pub const App = struct {
         inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @backingInt(@field(Timer, name)));
         if (app.taskbar) |tb| tb.destroy();
         app.taskbar = null;
+        app.stopTemps();
         app.removeTray();
         app.saveSettings();
         app.saveHistory();
@@ -1501,4 +1691,16 @@ pub fn monitors(buf: *[16]snap.Monitor) []const snap.Monitor {
 
 fn toRect(r: w.RECT) Rect {
     return .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom };
+}
+
+/// `template` with its one `placeholder` replaced by `value`.
+fn fillIn(buf: []u8, template: []const u8, placeholder: []const u8, value: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, template, placeholder) orelse return template;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ template[0..at], value, template[at + placeholder.len ..] }) catch template;
+}
+
+test "fillIn" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("Warn at 80°C", fillIn(&buf, "Warn at {d}°C", "{d}", "80"));
+    try std.testing.expectEqualStrings("no slot", fillIn(&buf, "no slot", "{d}", "80"));
 }

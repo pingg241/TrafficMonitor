@@ -160,6 +160,22 @@ pub const Settings = struct {
     tbar_avoid_widgets: bool = false,
     tbar_double_click_action: DoubleClick = .connection_info,
 
+    // Temperature
+    /// Which sensors are on (old bits: 1 CPU, 2 GPU, 4 disk, 8 board);
+    /// only the CPU is read.
+    hardware_monitor_item: u32 = 0,
+    cpu_temp_tip_enable: bool = false,
+    cpu_temp_tip_value: u8 = 80,
+    /// The program the sensor task was registered for: when the program
+    /// has been moved, the task must be registered again.
+    sensor_task_exe: FixedString(1024) = .{},
+
+    pub const hw_cpu: u32 = 1;
+
+    pub fn cpuTempOn(s: *const Settings) bool {
+        return s.hardware_monitor_item & hw_cpu != 0;
+    }
+
     pub const Key = struct { section: []const u8, name: []const u8 };
 
     pub const keys = .{
@@ -210,6 +226,10 @@ pub const Settings = struct {
         .tbar_right_space_win11 = Key{ .section = "task_bar", .name = "taskbar_right_space_win11" },
         .tbar_avoid_widgets = Key{ .section = "task_bar", .name = "avoid_overlap_with_widgets" },
         .tbar_double_click_action = Key{ .section = "task_bar", .name = "double_click_action" },
+        .hardware_monitor_item = Key{ .section = "general", .name = "hardware_monitor_item" },
+        .cpu_temp_tip_enable = Key{ .section = "notify_tip", .name = "cpu_temperature_tip_enable" },
+        .cpu_temp_tip_value = Key{ .section = "notify_tip", .name = "cpu_temperature_tip_value" },
+        .sensor_task_exe = Key{ .section = "zig", .name = "sensor_task_exe" },
     };
 
     comptime {
@@ -248,6 +268,7 @@ pub const Settings = struct {
         s.transparency = std.math.clamp(s.transparency, 20, 100);
         s.monitor_time_span = std.math.clamp(s.monitor_time_span, 200, 10_000);
         s.tbar_item_space = @min(s.tbar_item_space, 32);
+        s.cpu_temp_tip_value = std.math.clamp(s.cpu_temp_tip_value, 40, 120);
         s.tbar_offset_x = std.math.clamp(s.tbar_offset_x, -500, 500);
         s.tbar_offset_y = std.math.clamp(s.tbar_offset_y, -50, 50);
         s.tbar_left_space_win11 = @min(s.tbar_left_space_win11, 2000);

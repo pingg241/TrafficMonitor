@@ -10,6 +10,7 @@ const core = @import("core");
 const platform = @import("platform.zig");
 const render = @import("render.zig");
 const snap = core.snap;
+const sensor_helper = @import("sensor_helper.zig");
 const App = app_mod.App;
 
 const log = std.log.scoped(.smoke);
@@ -30,6 +31,8 @@ pub const Smoke = struct {
     old_shell: ?w.HWND = null,
     restart_wait: u8 = 0,
     explorer_launched: bool = false,
+    // CPU temperature.
+    temp_wait: u8 = 0,
 
     fn check(s: *Smoke, ok: bool, comptime what: []const u8, args: anytype) void {
         s.checks += 1;
@@ -261,6 +264,76 @@ pub const Smoke = struct {
         s.n -= 1; // wait another step
     }
 
+    /// The app starts the fake helper (`--sensor-helper --fake-sensor`)
+    /// and reads 42.5 °C from it through the pipe.
+    fn waitForTemp(s: *Smoke, app: *App) void {
+        if (app.temps) |t| if (t.state == .ok) {
+            var buf: [16]u8 = undefined;
+            const c = app.cpuTemp();
+            s.check(c != null and c.? == sensor_helper.fake_celsius and t.source == .fake, "CPU temperature read from the helper ({s}, {d} steps)", .{ core.sensor.format(&buf, c, false), s.temp_wait });
+            return;
+        };
+        s.temp_wait += 1;
+        if (s.temp_wait >= 40) {
+            const t = app.temps;
+            s.check(false, "CPU temperature read from the helper (state={?t}, failure={?t})", .{ if (t) |x| x.state else null, if (t) |x| x.failure else null });
+            return;
+        }
+        s.n -= 1;
+    }
+
+    fn helperPipe(buf: *[200]u16) ?[:0]const u16 {
+        return sensor_helper.pipeName(buf, null);
+    }
+
+    /// Opens the helper's pipe as the app would, waiting a few steps while
+    /// it is busy (it serves one client at a time).
+    fn openHelper(s: *Smoke, what: []const u8) ?sensor_helper.Connection {
+        var nb: [200]u16 = undefined;
+        var eb: [1024]u16 = undefined;
+        const name = helperPipe(&nb) orelse {
+            s.check(false, "{s}: no pipe name", .{what});
+            return null;
+        };
+        const exe = platform.exePath(&eb);
+        if (sensor_helper.Connection.open(name, exe)) |c| {
+            return c;
+        } else |e| {
+            s.temp_wait += 1;
+            if (s.temp_wait >= 15 or (e != error.Busy and e != error.NotRunning)) {
+                s.check(false, "{s}: could not connect to the helper ({t})", .{ what, e });
+                return null;
+            }
+            s.n -= 1;
+            return null;
+        }
+    }
+
+    /// Anything but a well-formed request costs the client its connection.
+    fn badRequest(s: *Smoke, app: *App) void {
+        if (s.temp_wait == 0 or app.temps != null) {
+            // Let go of the app's own connection first.
+            app.settings.hardware_monitor_item &= ~core.settings.Settings.hw_cpu;
+            app.stopTemps();
+            s.temp_wait = 0;
+        }
+        const c = s.openHelper("malformed request") orelse return;
+        defer c.close();
+        s.temp_wait = 0;
+        const sent = c.sendRaw("not a sensor request");
+        const reply = c.request(1500);
+        s.check(sent and reply == null, "helper drops a client that sends a malformed request (sent={}, reply={})", .{ sent, reply != null });
+    }
+
+    /// ...and goes on serving the next one.
+    fn reconnect(s: *Smoke) void {
+        const c = s.openHelper("after a malformed request") orelse return;
+        defer c.close();
+        s.temp_wait = 0;
+        const r = c.request(1500);
+        s.check(r != null and r.?.status == .ok and r.?.celsius().? == sensor_helper.fake_celsius, "helper serves the next client after dropping one", .{});
+    }
+
     pub fn step(s: *Smoke, app: *App) void {
         const hwnd = app.hwnd.?;
         defer s.n += 1;
@@ -407,6 +480,13 @@ pub const Smoke = struct {
                     }
                 };
             },
+            15 => {
+                app.settings.hardware_monitor_item |= core.settings.Settings.hw_cpu;
+                s.temp_wait = 0;
+            },
+            16 => s.waitForTemp(app),
+            17 => s.badRequest(app),
+            18 => s.reconnect(),
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});

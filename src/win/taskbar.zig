@@ -375,6 +375,10 @@ pub const Taskbar = struct {
                     const label = if (b == .cpu) i18n.utf8(lang, .label_cpu) else i18n.utf8(lang, .label_mem);
                     return tb.renderer.measure(label, .label) + gap + tb.renderer.measure(pct, .value);
                 },
+                .cpu_temp => {
+                    var tb_: [16]u8 = undefined;
+                    return tb.renderer.measure(i18n.utf8(lang, .label_temp), .label) + gap + tb.renderer.measure(core.sensor.format(&tb_, 100, false), .value);
+                },
                 .today => {
                     var sb: [32]u8 = undefined;
                     const size = units.formatSize(&sb, 1000 * 1024 * 1024 * 1024 - 1, .{ .short = true });
@@ -509,6 +513,10 @@ pub const Taskbar = struct {
                     .cpu => {
                         cell.label = i18n.utf8(lang, .label_cpu);
                         cell.value = if (m.cpu_percent) |c| units.formatPercent(&buf[1], c, app.settings.hide_percent) else "-";
+                    },
+                    .cpu_temp => {
+                        cell.label = i18n.utf8(lang, .label_temp);
+                        cell.value = core.sensor.format(&buf[1], app.cpuTemp(), false);
                     },
                     .memory => {
                         cell.label = i18n.utf8(lang, .label_mem);

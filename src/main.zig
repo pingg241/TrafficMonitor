@@ -5,6 +5,10 @@ const builtin = @import("builtin");
 const w = @import("win/w32.zig");
 const app_mod = @import("win/app.zig");
 const crash = @import("win/crash.zig");
+const platform = @import("win/platform.zig");
+const sensor_helper = @import("win/sensor_helper.zig");
+const pawnio = @import("win/pawnio.zig");
+const sensor_client = @import("win/sensor_client.zig");
 const core = @import("core");
 const L = w.L;
 
@@ -27,6 +31,18 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (smoke_dir) |d| init.gpa.free(d);
     var crash_dir: ?[]u8 = null;
     defer if (crash_dir) |d| init.gpa.free(d);
+    // `--sensor-helper [--fake-sensor]`: the elevated temperature helper.
+    // `--sensor-probe <SID>`: connect to that user's helper (CI).
+    // `--pawnio-test`: load PawnIO's Echo module and the CPU module (CI).
+    var sensor_mode: enum { none, helper, fake_helper, pawnio_test } = .none;
+    var probe_sid: ?[]u8 = null;
+    defer if (probe_sid) |p| init.gpa.free(p);
+    // `--register-sensor-task <dir>` / `--remove-sensor-task`: what the
+    // temperature menu does (one UAC prompt), for CI. 0 done, 1 cancelled,
+    // 2 failed.
+    var task_dir: ?[]u8 = null;
+    defer if (task_dir) |d| init.gpa.free(d);
+    var remove_task = false;
     {
         var it = try init.minimal.args.iterateAllocator(init.gpa);
         defer it.deinit();
@@ -38,8 +54,43 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, arg, "--crash-test")) {
                 const d = it.next() orelse return 64;
                 crash_dir = try init.gpa.dupe(u8, d);
+            } else if (std.mem.eql(u8, arg, "--sensor-helper")) {
+                if (sensor_mode == .none) sensor_mode = .helper;
+            } else if (std.mem.eql(u8, arg, "--fake-sensor")) {
+                sensor_mode = .fake_helper;
+            } else if (std.mem.eql(u8, arg, "--pawnio-test")) {
+                sensor_mode = .pawnio_test;
+            } else if (std.mem.eql(u8, arg, "--sensor-probe")) {
+                const sid = it.next() orelse return 64;
+                probe_sid = try init.gpa.dupe(u8, sid);
+            } else if (std.mem.eql(u8, arg, "--register-sensor-task")) {
+                const d = it.next() orelse return 64;
+                task_dir = try init.gpa.dupe(u8, d);
+            } else if (std.mem.eql(u8, arg, "--remove-sensor-task")) {
+                remove_task = true;
             }
         }
+    }
+
+    if (probe_sid) |sid| return sensor_helper.probe(sid);
+    if (task_dir != null or remove_task) {
+        const r = if (task_dir) |d| sensor_client.registerTask(init.gpa, d) else sensor_client.unregisterTask(init.gpa);
+        return switch (r) {
+            .done => 0,
+            .cancelled => 1,
+            .failed => 2,
+        };
+    }
+    if (sensor_mode != .none) {
+        var exe_buf: [1024]u16 = undefined;
+        const exe = platform.exePath(&exe_buf) orelse return 3;
+        const dir = exe[0 .. std.mem.lastIndexOfScalar(u16, exe, '\\') orelse return 3];
+        return switch (sensor_mode) {
+            .helper => sensor_helper.run(dir, false),
+            .fake_helper => sensor_helper.run(dir, true),
+            .pawnio_test => pawnio.selfTest(dir),
+            .none => unreachable,
+        };
     }
 
     // Per-monitor DPI awareness is also declared in the manifest; this call

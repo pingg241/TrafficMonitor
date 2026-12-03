@@ -19,11 +19,12 @@ pub const Builtin = enum(u5) {
     down = 1,
     cpu = 2,
     memory = 3,
+    cpu_temp = 5,
     total = 10,
     today = 12,
 
     /// The order they are shown in.
-    pub const order = [_]Builtin{ .up, .down, .total, .cpu, .memory, .today };
+    pub const order = [_]Builtin{ .up, .down, .total, .cpu, .cpu_temp, .memory, .today };
 
     pub fn bit(b: Builtin) u32 {
         return @as(u32, 1) << @backingInt(b);
@@ -238,9 +239,11 @@ fn rc(l: i32, t: i32, rt: i32, b: i32) Rect {
 test "display items from the old mask" {
     var buf: [Builtin.order.len]Builtin = undefined;
     try testing.expectEqualSlices(Builtin, &.{ .up, .down }, builtinsFromMask(0b11, &buf));
-    try testing.expectEqualSlices(Builtin, &.{ .up, .down, .total, .cpu, .memory, .today }, builtinsFromMask(0xFFFF_FFFF, &buf));
+    try testing.expectEqualSlices(Builtin, &.{ .up, .down, .total, .cpu, .cpu_temp, .memory, .today }, builtinsFromMask(0xFFFF_FFFF, &buf));
     // GPU (4) and temperatures (5-8) are not built in yet.
-    try testing.expectEqualSlices(Builtin, &.{.cpu}, builtinsFromMask(Builtin.cpu.bit() | (1 << 4) | (1 << 5), &buf));
+    try testing.expectEqualSlices(Builtin, &.{.cpu}, builtinsFromMask(Builtin.cpu.bit() | (1 << 4) | (1 << 6), &buf));
+    // Bit 5 is the old TDI_CPU_TEMP.
+    try testing.expectEqualSlices(Builtin, &.{.cpu_temp}, builtinsFromMask(1 << 5, &buf));
     try testing.expectEqual(0, builtinsFromMask(0, &buf).len);
 }
 

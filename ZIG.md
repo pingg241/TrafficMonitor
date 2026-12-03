@@ -45,6 +45,19 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
   资源管理器重启后自动回到新的任务栏；找不到任务栏或嵌入失败时变成右下角的小浮窗。
   可显示上传、下载、总速度、CPU、内存、今日流量和任意插件项目，文字颜色跟随任务栏的深浅色。
   沿用旧版 `[task_bar]` 里的显示项目、左侧显示、单行排列、间距、偏移、Win11 小组件/时钟留空和双击动作等设置。
+- CPU 温度：右键菜单“CPU 温度”里打开，显示在 CPU 条后面（如 `23%  47°C`），也可加到任务栏窗口；超过设定温度时托盘提醒
+  （降温后再超过、且间隔 10 分钟以上才再提醒）。沿用旧版 `[general] hardware_monitor_item` 和 `[notify_tip] cpu_temperature_tip_*`。
+  读 CPU 温度要用驱动，用的是 [PawnIO](https://pawnio.eu)（签名驱动，只运行签名的小模块，没有旧版 WinRing0 那种任意读写物理内存的漏洞）：
+  - 驱动由用户自己安装：没装时菜单里是“获取 PawnIO 驱动…”，只是打开 pawnio.eu，程序不下载、不安装驱动。
+  - 装好后点一次“允许读取温度…”：弹一次 UAC，建一个计划任务 `TrafficMonitor\SensorHelper-<用户SID>`，
+    以后程序不用管理员权限，用 `schtasks /Run` 启动这个任务，由它以管理员身份运行 `TrafficMonitor.exe --sensor-helper`。
+    “不再读取温度”删除这个任务（同样一次 UAC）。程序换了位置时菜单提示重新允许。
+  - 助手和程序之间用命名管道 `\\.\pipe\TrafficMonitorSensor-<SID>` 传固定 32 字节的请求和回复，管道只允许本用户和 SYSTEM 打开、
+    拒绝远程连接、只有一个实例；程序连上后核对管道另一端就是同一个 exe；格式不对的请求直接断开那个连接。助手空闲 1 分钟自己退出。
+  - 助手只加载 `pawnio` 文件夹里的 `IntelMSR.bin`（Intel，读温度 MSR）或 `AMDFamily17.bin`（AMD 17h 及以后，读 SMN 温度寄存器），
+    加载前核对 SHA-256（写死在 `src/core/sensor.zig`）。这些模块来自 PawnIO.Modules 0.2.11 发布包，LGPL 2.1，
+    原样放在 `third_party/pawnio-modules`（含许可证和源码地址）。驱动本身不随程序分发，程序只通过它公开的 IOCTL 接口调用。
+  - 没有驱动或读取失败时，退而读 ACPI 热区（`\Thermal Zone Information(*)\Temperature`，很多机器上不准或没有），菜单里会注明。
 - 配置：继续读写原来的 `config.ini` 和 `history_traffic.dat`，新增选项放在 `[zig]` 节里。
 
 ## 真机 Windows 测试（GitHub Actions）
@@ -55,5 +68,11 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
 自检也打开任务栏窗口，检查它嵌进任务栏、任务按钮区让出位置、靠左和单行布局，Debug 那一轮还会结束资源管理器，
 检查窗口回到新的任务栏（只在 CI 里这样做，环境变量 `TM_SMOKE_RESTART_EXPLORER=1`）。
 自检 60 秒没有进展时自己打印主线程调用栈并退出（退出码 4），每轮最多跑 5 分钟。
+自检还会打开 CPU 温度：程序启动假的助手（`--sensor-helper --fake-sensor`，固定 42.5°C）并通过管道读到温度，再发一个格式错误的请求，
+检查助手只断开这个连接、接着照常服务下一个。
+“Sensor helper access”一步建一个临时本地用户，检查它连不上 runner 用户的助手管道，而 runner 自己能读到（`--sensor-probe <SID>`）。
+“CPU temperature through PawnIO”一步在 CI 虚拟机上静默安装 PawnIO（只在 CI 里，用户的机器上从不由程序安装），
+用 `--pawnio-test` 检查驱动能运行签名的 Echo 模块，再用 `--register-sensor-task` 走一遍菜单里的建任务流程、启动任务、读温度，
+最后 `--remove-sensor-task` 删除。虚拟机可能不开放温度寄存器，读不到时只记警告。
 `TrafficMonitor.exe --crash-test <目录>` 故意崩溃一次，CI 检查 `crash.log` 和转储都写出来了。
 前一步失败不影响后面的步骤。只在手动触发或提交信息含 `[windows-ci]`（里程碑完成）时运行。
