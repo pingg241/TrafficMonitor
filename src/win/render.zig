@@ -166,9 +166,16 @@ pub const Renderer = struct {
         if (r.dc != null and r.width == width and r.height == height) return;
         r.releaseSurface();
         const info: w.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = width, .biHeight = -height } };
-        r.dc = w.CreateCompatibleDC(null) orelse return error.GdiFailed;
-        r.bmp = w.CreateDIBSection(null, &info, w.DIB_RGB_COLORS, &r.bits, null, 0) orelse return error.GdiFailed;
-        r.old_bmp = w.SelectObject(r.dc.?, @ptrCast(r.bmp.?));
+        // Build the new surface in locals and store it only once complete,
+        // so a failure leaves the renderer empty rather than half set up.
+        const dc = w.CreateCompatibleDC(null) orelse return error.GdiFailed;
+        errdefer _ = w.DeleteDC(dc);
+        var bits: ?*anyopaque = null;
+        const bmp = w.CreateDIBSection(null, &info, w.DIB_RGB_COLORS, &bits, null, 0) orelse return error.GdiFailed;
+        r.old_bmp = w.SelectObject(dc, @ptrCast(bmp));
+        r.dc = dc;
+        r.bmp = bmp;
+        r.bits = bits;
         r.width = width;
         r.height = height;
     }
@@ -194,6 +201,7 @@ pub const Renderer = struct {
 
     /// Shows the last drawn surface at `pos` with the given opacity.
     pub fn present(r: *Renderer, hwnd: w.HWND, pos: w.POINT, opacity: u8) void {
+        if (r.dc == null) return;
         const size: w.SIZE = .{ .cx = r.width, .cy = r.height };
         const src: w.POINT = .{};
         const blend: w.BLENDFUNCTION = .{ .SourceConstantAlpha = opacity };

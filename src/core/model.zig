@@ -60,15 +60,25 @@ pub const Model = struct {
     pub fn resolve(settings: *const Settings, ifaces: []const Interface) struct { traffic.Selection, bool } {
         if (settings.auto_select) return .{ .auto, false };
         const name = settings.connection_name.slice();
+        // Filter layers (WFP, QoS, ...) repeat their adapter's name with a
+        // suffix or even verbatim, and loopback has no real traffic; neither
+        // is offered in the menu, so a saved name never resolves to one.
         for (ifaces) |i| {
+            if (!selectable(i)) continue;
             if (std.mem.eql(u8, i.description, name) or std.mem.eql(u8, i.alias, name))
                 return .{ .{ .one = i.sample.id }, false };
         }
         for (ifaces) |i| {
+            if (!selectable(i)) continue;
             if (std.ascii.eqlIgnoreCase(i.description, name) or std.ascii.eqlIgnoreCase(i.alias, name))
                 return .{ .{ .one = i.sample.id }, false };
         }
         return .{ .auto, true };
+    }
+
+    /// Interfaces a user can pick as their connection.
+    pub fn selectable(i: Interface) bool {
+        return i.sample.kind == .physical or i.sample.kind == .virtual;
     }
 
     pub fn tick(m: *Model, gpa: std.mem.Allocator, settings: *const Settings, in: Input) error{OutOfMemory}!void {
@@ -160,6 +170,26 @@ test "a named connection is selected by description or alias" {
 
     s.connection_name = .init("gone");
     const sel2, const missing2 = Model.resolve(&s, &ifaces);
+    try testing.expectEqual(traffic.Selection.auto, sel2);
+    try testing.expect(missing2);
+}
+
+test "a saved name never resolves to a filter layer or loopback" {
+    var s: Settings = .{};
+    s.auto_select = false;
+    s.connection_name = .init("Intel(R) Ethernet");
+    const ifaces = [_]Interface{
+        iface(9, 0, 0, .loopback, "Intel(R) Ethernet"),
+        iface(7, 0, 0, .filter, "Intel(R) Ethernet"),
+        iface(8, 0, 0, .filter, "intel(r) ethernet"),
+        iface(3, 0, 0, .physical, "Intel(R) Ethernet"),
+    };
+    const sel, const missing = Model.resolve(&s, &ifaces);
+    try testing.expectEqual(traffic.Selection{ .one = 3 }, sel);
+    try testing.expect(!missing);
+
+    // With only the filter layer left, the name counts as missing.
+    const sel2, const missing2 = Model.resolve(&s, ifaces[0..3]);
     try testing.expectEqual(traffic.Selection.auto, sel2);
     try testing.expect(missing2);
 }

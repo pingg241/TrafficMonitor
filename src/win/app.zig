@@ -599,7 +599,7 @@ pub const App = struct {
         _ = w.AppendMenuW(conn, w.MF_STRING | w.MFT_RADIOCHECK | check(st.auto_select or app.model.selection_missing), @intFromEnum(Cmd.conn_auto), t(app, .menu_auto_select));
         _ = w.AppendMenuW(conn, w.MF_SEPARATOR, 0, null);
         for (app.sampler.ifaces.items) |i| {
-            if (i.sample.kind == .filter or i.sample.kind == .loopback) continue;
+            if (!core.model.Model.selectable(i)) continue;
             if (names.items.len >= 64) break;
             const desc = app.gpa.dupe(u8, i.description) catch break;
             names.append(app.gpa, desc) catch {

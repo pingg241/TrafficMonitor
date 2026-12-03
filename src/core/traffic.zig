@@ -121,7 +121,10 @@ pub const Meter = struct {
         const last = m.last_ns;
         m.last_ns = now_ns;
         const prev_ns = last orelse return .{};
-        if (now_ns <= prev_ns) return .{};
+        // The counters have already moved on to this sample, so the bytes
+        // must be reported even when no time passed (or the clock stepped
+        // back); otherwise they would be missing from the day's total.
+        if (now_ns <= prev_ns) return .{ .rx_bytes = reading.rx_bytes, .tx_bytes = reading.tx_bytes };
 
         reading.elapsed_ns = now_ns - prev_ns;
         reading.rx_rate = perSecond(reading.rx_bytes, reading.elapsed_ns);
@@ -244,13 +247,24 @@ test "an interface that disappears and returns starts a new baseline" {
     try testing.expectEqual(@as(u64, 0), r.rx_rate);
 }
 
-test "clock not advancing yields no reading" {
+test "clock not advancing yields no rate but keeps the bytes" {
     var m: Meter = .{};
     defer m.deinit(testing.allocator);
     const a = [_]Sample{.{ .id = 1, .rx_bytes = 0, .tx_bytes = 0, .kind = .physical }};
+    const b = [_]Sample{.{ .id = 1, .rx_bytes = 700, .tx_bytes = 300, .kind = .physical }};
+    const c = [_]Sample{.{ .id = 1, .rx_bytes = 1700, .tx_bytes = 800, .kind = .physical }};
     _ = try m.update(testing.allocator, 5, &a, .auto);
-    const r = try m.update(testing.allocator, 5, &a, .auto);
+    const r = try m.update(testing.allocator, 5, &b, .auto);
     try testing.expectEqual(@as(u64, 0), r.elapsed_ns);
+    try testing.expectEqual(@as(u64, 0), r.rx_rate);
+    try testing.expectEqual(@as(u64, 700), r.rx_bytes);
+    try testing.expectEqual(@as(u64, 300), r.tx_bytes);
+    // The next sample counts only what came after, so nothing is lost or
+    // counted twice.
+    const r2 = try m.update(testing.allocator, 5 + s_per, &c, .auto);
+    try testing.expectEqual(@as(u64, 1000), r2.rx_bytes);
+    try testing.expectEqual(@as(u64, 1000), r2.rx_rate);
+    try testing.expectEqual(@as(u64, 500), r2.tx_bytes);
 }
 
 test "smoothing" {
