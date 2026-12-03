@@ -56,9 +56,9 @@ jobs:
         id: build
         if: ${{ !cancelled() }}
         run: |
-          zig build --color off -p out-debug
+          zig build --color off -Dtarget=x86_64-windows-gnu -p out-debug
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::Debug build failed"; exit 1 }
-          zig build --color off -Doptimize=ReleaseSmall -p out-release
+          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -p out-release
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::ReleaseSmall build failed"; exit 1 }
 
       # The self-test plugins and the old PluginDemo, built with MSVC like
