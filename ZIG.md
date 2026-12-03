@@ -49,10 +49,11 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
 
 ## 真机 Windows 测试（GitHub Actions）
 
-`.github/workflows/zig-windows.yml` 在 windows-latest 上跑全部单元测试（每个模块单独列出结果）、构建 Debug 和 ReleaseSmall，
+`.github/workflows/zig-windows.yml` 在 windows-latest（Windows 11 式任务栏）和 windows-2022（经典任务栏）上各跑一遍：全部单元测试（每个模块单独列出结果）、构建 Debug 和 ReleaseSmall，
 再用 `TrafficMonitor.exe --smoke-test <目录>` 启动真实窗口自检（显示、切换详细信息、150% DPI、贴边收起和滑出、切换主题，退出时检查泄漏）。
 还会用 MSVC 编译测试插件（正常、访问违例、抛 C++ 异常、两个栈溢出、第 1 版接口、GDI 绘制）和旧的 PluginDemo，放进 `plugins` 后由自检逐个检查。
 自检也打开任务栏窗口，检查它嵌进任务栏、任务按钮区让出位置、靠左和单行布局，Debug 那一轮还会结束资源管理器，
 检查窗口回到新的任务栏（只在 CI 里这样做，环境变量 `TM_SMOKE_RESTART_EXPLORER=1`）。
+自检 60 秒没有进展时自己打印主线程调用栈并退出（退出码 4），每轮最多跑 5 分钟。
 `TrafficMonitor.exe --crash-test <目录>` 故意崩溃一次，CI 检查 `crash.log` 和转储都写出来了。
 前一步失败不影响后面的步骤。只在手动触发或提交信息含 `[windows-ci]`（里程碑完成）时运行。

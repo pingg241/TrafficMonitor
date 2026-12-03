@@ -69,12 +69,15 @@ pub const Smoke = struct {
             s.check(p.draws_ex > 0, "custom item drawn through the drawer ({d} times)", .{p.draws_ex});
 
             // Hide one of its items and show it again.
-            const before = app.plugin_rows;
+            // Counted right before and after, with no drawing in between:
+            // drawing can switch off a crashing plugin and drop its rows.
+            const before = p.rowCount();
             _ = app.settings.plugin_hidden_items.setContained("tm_test.host", true);
             p.refreshShown(app.settings.plugin_hidden_items.slice());
-            app.plugin_rows = p.rowCount();
+            const after = p.rowCount();
+            s.check(after + 1 == before, "hiding a plugin item removes its row ({d} -> {d})", .{ before, after });
+            app.plugin_rows = after;
             app.relayout();
-            s.check(app.plugin_rows + 1 == before, "hiding a plugin item removes its row ({d} -> {d})", .{ before, app.plugin_rows });
             _ = app.settings.plugin_hidden_items.setContained("tm_test.host", false);
             p.refreshShown(app.settings.plugin_hidden_items.slice());
             app.plugin_rows = p.rowCount();
