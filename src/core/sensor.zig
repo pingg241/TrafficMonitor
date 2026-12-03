@@ -417,7 +417,7 @@ test "reply: round trip and validation" {
     wrong[0] ^= 1;
     try testing.expect(Reply.decode(&wrong) == null);
     // An unknown status from a newer helper still decodes.
-    const future = Reply{ .status = @enumFromInt(42) };
+    const future = Reply{ .status = @fromBackingInt(@intCast(42)) };
     try testing.expectEqual(@as(u16, 42), @backingInt(Reply.decode(&future.encode()).?.status));
 }
 

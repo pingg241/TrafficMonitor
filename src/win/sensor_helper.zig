@@ -317,7 +317,7 @@ pub fn probe(sid: []const u8) u8 {
     };
     defer conn.close();
     const r = conn.request(3000) orelse return 3;
-    log.info("probe: reply {t} {d}", .{ r.status, r.cpu_centi });
+    log.info("probe: reply {t} {d} source {t}", .{ r.status, r.cpu_centi, r.source });
     return if (r.status == .ok) 0 else 3;
 }
 
