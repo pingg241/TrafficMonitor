@@ -1,7 +1,9 @@
 name: Release CI
+# The old C++/MFC build. Version tags (v*) now publish the Zig build
+# (zig-release.yml), so this one runs only when started from the Actions
+# tab. windows-latest's newest Visual Studio may come without MFC; the
+# Zig workflow shows how to add it when it is missing.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
 
 jobs:

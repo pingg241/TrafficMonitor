@@ -1,0 +1,222 @@
+name: Zig release
+
+# Publishes the Zig build as a GitHub release.
+#
+# - Pushing a tag like v2.1.0 publishes that version as the latest release
+#   (a tag with a suffix, like v2.1.0-beta.1, becomes a pre-release).
+# - From the Actions tab ("Run workflow") it releases a tag that already
+#   exists, as a draft unless "draft" is unticked.
+#
+# The tagged commit first goes through the whole Windows test workflow on
+# both runners, with the tag's version built in. Its steps all run even
+# when one fails, but any failure stops the release. The release itself
+# only uses this workflow's own GITHUB_TOKEN.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release, like v2.1.0
+        type: string
+        required: true
+      draft:
+        description: Only create a draft release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One run per tag at a time; a second run waits and then finds the release
+# already there.
+concurrency:
+  group: zig-release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      draft: ${{ steps.check.outputs.draft }}
+    steps:
+      # The version must be one the update check can compare
+      # (src/core/update.zig: v, 1 to 4 numbers, optional -suffix of letters,
+      # digits and dots), and each number must fit the file's version
+      # resource (65535). The tag must exist and have no release yet.
+      - name: Check the tag and version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){0,3}(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error title=release::tag '$TAG' is not a version like v2.1.0 or v2.1.0-beta.1"; exit 1
+          fi
+          version="${TAG#v}"
+          IFS=. read -ra nums <<< "${version%%-*}"
+          for n in "${nums[@]}"; do
+            if (( 10#$n > 65535 )); then echo "::error title=release::$n in '$TAG' is above 65535"; exit 1; fi
+          done
+          sha=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha) || { echo "::error title=release::tag $TAG not found"; exit 1; }
+          tags=$(gh api "repos/$REPO/releases?per_page=100" --paginate --jq '.[].tag_name')
+          if grep -qxF "$TAG" <<< "$tags"; then
+            echo "::error title=release::a release for $TAG already exists (draft or not); it is left alone"; exit 1
+          fi
+          prerelease=false; [[ "$version" == *-* ]] && prerelease=true
+          draft=false; [[ "$DRAFT" == true ]] && draft=true
+          {
+            echo "tag=$TAG"; echo "version=$version"; echo "sha=$sha"
+            echo "prerelease=$prerelease"; echo "draft=$draft"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice title=release::$TAG ($version) at $sha, draft $draft, pre-release $prerelease"
+
+  test:
+    needs: prepare
+    uses: ./.github/workflows/zig-windows.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+
+  release:
+    needs: [prepare, test]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DRAFT: ${{ needs.prepare.outputs.draft }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      # The same command as the tested ReleaseSmall build.
+      - name: Build
+        run: |
+          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall "-Dversion=$env:VERSION" -p out
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::failed"; exit 1 }
+          $info = (Get-Item out\bin\TrafficMonitor.exe).VersionInfo
+          if ($info.ProductVersion -ne $env:VERSION -or $info.FileVersion -ne $env:VERSION) {
+            Write-Output "::error title=build::file version is $($info.FileVersion) / $($info.ProductVersion), want $env:VERSION"; exit 1
+          }
+          Write-Output "::notice title=build::TrafficMonitor.exe $($info.ProductVersion)"
+
+      # TrafficMonitor-<tag>-x64.zip holds one folder with the program, the
+      # signed PawnIO modules (with their LGPL 2.1 licence and source
+      # address), the project licence and a short readme.
+      - name: Package
+        run: |
+          $name = "TrafficMonitor-$env:TAG-x64"
+          $dir = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item out\bin\TrafficMonitor.exe $dir
+          Copy-Item -Recurse out\bin\pawnio (Join-Path $dir 'pawnio')
+          foreach ($f in 'IntelMSR.bin', 'AMDFamily17.bin', 'Echo.bin', 'COPYING', 'README.md') {
+            if (-not (Test-Path (Join-Path $dir "pawnio\$f"))) { Write-Output "::error title=package::pawnio\$f missing"; exit 1 }
+          }
+          Copy-Item LICENSE (Join-Path $dir 'LICENSE.txt')
+          $readme = @(
+            "TrafficMonitor $env:TAG (Zig)",
+            '',
+            'Unzip anywhere and run TrafficMonitor.exe. Settings are kept in config.ini',
+            'next to it, in the same format as the old version.',
+            '',
+            'pawnio\ holds the signed PawnIO modules used to read the CPU temperature.',
+            'They are licensed under the GNU LGPL 2.1 (pawnio\COPYING); their source',
+            'is at https://github.com/namazso/PawnIO.Modules. The PawnIO driver itself',
+            'is not included: install it from https://pawnio.eu if you want the CPU',
+            'temperature.',
+            '',
+            "Source: https://github.com/$env:REPO/tree/$env:TAG"
+          )
+          Set-Content -Path (Join-Path $dir 'README.txt') -Value $readme -Encoding utf8
+          $zip = "dist\$name.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          # sha256sum's format, with LF line ends, so `sha256sum -c` reads it.
+          [IO.File]::WriteAllText("$pwd\dist\SHA256SUMS.txt", "$hash  $name.zip`n")
+          "zip=$zip" >> $env:GITHUB_ENV
+          "ZIP_HASH=$hash" >> $env:GITHUB_ENV
+          Write-Output "::notice title=package::$name.zip sha256 $hash"
+
+      # .github/release-notes/<tag>.md when there is one, then the checksum.
+      - name: Release notes
+        run: |
+          $file = ".github/release-notes/$env:TAG.md"
+          $notes = if (Test-Path $file) { Get-Content -Raw $file } else { "TrafficMonitor $env:TAG (Zig)`n" }
+          $notes += "`n`n``TrafficMonitor-$env:TAG-x64.zip`` 的 SHA-256：``$env:ZIP_HASH``（也在 SHA256SUMS.txt 里）`n"
+          [IO.File]::WriteAllText("$pwd\dist\notes.md", $notes)
+
+      - name: Create the release
+        run: |
+          # Checked again right before, in case another run made one.
+          $tags = gh api "repos/$env:REPO/releases?per_page=100" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=release::could not list releases"; exit 1 }
+          if ($tags -contains $env:TAG) { Write-Output "::error title=release::a release for $env:TAG already exists; it is left alone"; exit 1 }
+          $flags = @('--verify-tag', '--title', "TrafficMonitor $env:TAG", '--notes-file', 'dist\notes.md')
+          if ($env:DRAFT -eq 'true') { $flags += '--draft' }
+          if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease'; $flags += '--latest=false' }
+          elseif ($env:DRAFT -ne 'true') { $flags += '--latest' }
+          gh release create $env:TAG $env:zip dist\SHA256SUMS.txt -R $env:REPO @flags
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=release::gh release create failed"; exit 1 }
+          $kind = if ($env:DRAFT -eq 'true') { 'draft' } elseif ($env:PRERELEASE -eq 'true') { 'pre-release' } else { 'latest release' }
+          Write-Output "::notice title=release::$env:TAG created as $kind"
+
+      # A published release: downloads the assets back and checks the
+      # checksum, then, unless it is a pre-release, builds an older version
+      # and asks GitHub the way the program does: it must offer this tag as
+      # an update. GitHub's "latest" can lag a little, so that check is
+      # tried a few times. (A draft is not public, so there is nothing to
+      # check yet.)
+      - name: Check the published release
+        if: ${{ needs.prepare.outputs.draft != 'true' }}
+        run: |
+          $failed = $false
+          New-Item -ItemType Directory -Force check | Out-Null
+          gh release download $env:TAG -R $env:REPO -D check
+          $name = "TrafficMonitor-$env:TAG-x64.zip"
+          $got = if (Test-Path "check\$name") { (Get-FileHash -Algorithm SHA256 "check\$name").Hash.ToLowerInvariant() } else { '' }
+          $sums = if (Test-Path check\SHA256SUMS.txt) { Get-Content -Raw check\SHA256SUMS.txt } else { '' }
+          if ($got -and $sums -match "^$got  $([regex]::Escape($name))") { Write-Output "::notice title=assets::zip and SHA256SUMS.txt match ($got)" }
+          else { Write-Output "::error title=assets::downloaded zip '$got' does not match SHA256SUMS.txt '$($sums.Trim())'"; $failed = $true }
+          if ($env:DRAFT -ne 'true' -and $env:PRERELEASE -ne 'true') {
+            $latest = gh api "repos/$env:REPO/releases/latest" --jq .tag_name
+            if ($latest -eq $env:TAG) { Write-Output "::notice title=latest::$latest" }
+            else { Write-Output "::error title=latest::GitHub's latest release is '$latest', not $env:TAG"; $failed = $true }
+            zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dversion=1.0.0 -p out-old
+            $line = ''
+            for ($i = 0; $i -lt 5; $i++) {
+              $p = Start-Process out-old\bin\TrafficMonitor.exe -ArgumentList '--update-test', $env:REPO -Wait -PassThru -RedirectStandardError update-old.log
+              $line = (Get-Content update-old.log -ErrorAction SilentlyContinue) -join ' / '
+              if ($p.ExitCode -eq 0 -and $line -match "newer release $([regex]::Escape($env:TAG)) ") { break }
+              Start-Sleep -Seconds 15
+            }
+            if ($line -match "newer release $([regex]::Escape($env:TAG)) ") { Write-Output "::notice title=update check from 1.0.0::$line" }
+            elseif ($line -match 'HTTP 403') { Write-Output "::warning title=update check from 1.0.0::rate limited: $line" }
+            else { Write-Output "::error title=update check from 1.0.0::$line"; $failed = $true }
+          }
+          exit [int]$failed

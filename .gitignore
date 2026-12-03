@@ -300,3 +300,7 @@ __pycache__/
 !/TrafficMonitor/language/*.ini
 *.diagsession
 enc_temp*
+
+# Zig
+.zig-cache/
+zig-out/

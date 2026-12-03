@@ -1,0 +1,390 @@
+name: Zig Windows tests
+
+# Runs only when asked: from the Actions tab (workflow_dispatch), for a
+# pushed commit whose message contains "[windows-ci]", which is how a
+# finished milestone is marked, or from the release workflow
+# (zig-release.yml), which passes the commit and the version to build in.
+# Other pushes start no job.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/zig-rewrite-*']
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
+      version:
+        description: Version to build in (-Dversion)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || inputs.version != '' || contains(github.event.head_commit.message, '[windows-ci]')
+    # windows-latest has the Windows 11 taskbar; windows-2022 the classic
+    # one, where the taskbar window shrinks the task list.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      # Each source file is its own test program, and the build runs every
+      # one of them even when another fails to compile or crashes. Every
+      # module's result is listed in the summary and as an annotation.
+      - name: Unit tests (every module)
+        id: tests
+        run: |
+          zig build test --summary all --color off 2>&1 | Tee-Object -FilePath tests.log
+          $code = $LASTEXITCODE
+          "## Unit tests" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path tests.log -Pattern 'run test|Build Summary' | ForEach-Object { $_.Line } >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          # GitHub keeps at most 10 notices per step, so all modules go into
+          # one notice; each failing module also gets its own error.
+          $lines = @()
+          foreach ($m in Select-String -Path tests.log -Pattern 'run test (\S+) (.*)') {
+            $name = $m.Matches[0].Groups[1].Value
+            $rest = $m.Matches[0].Groups[2].Value
+            $lines += "$name $rest"
+            if ($rest -match 'fail|crash|error|timeout') { Write-Output "::error title=test $name::$rest" }
+          }
+          $total = Select-String -Path tests.log -Pattern 'Build Summary.*' | Select-Object -Last 1
+          $lines += "$($total.Line.Trim())"
+          Write-Output "::notice title=unit tests::$($lines -join '%0A')"
+          exit $code
+
+      # A release run builds its version in, so the update check below and
+      # the self-test run the very version that is released.
+      - name: Build (Debug and ReleaseSmall)
+        id: build
+        if: ${{ !cancelled() }}
+        env:
+          TM_VERSION: ${{ inputs.version }}
+        run: |
+          $vopt = @()
+          if ($env:TM_VERSION) { $vopt = @("-Dversion=$env:TM_VERSION"); Write-Output "::notice title=build::version $env:TM_VERSION" }
+          zig build --color off -Dtarget=x86_64-windows-gnu @vopt -p out-debug
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::Debug build failed"; exit 1 }
+          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall @vopt -p out-release
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::ReleaseSmall build failed"; exit 1 }
+
+      # The self-test plugins and the old PluginDemo, built with MSVC like
+      # real plugins are, and copied next to both builds. Each one is built
+      # on its own, so one failing does not stop the others.
+      - name: Build plugins with MSVC
+        id: plugins
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsver = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          # PluginDemo is an MFC DLL; the runner's Visual Studio may come
+          # without MFC, so add it (for the newest toolset) when missing.
+          $mfc = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (-not $mfc) {
+            $p = Start-Process -Wait -PassThru -FilePath "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe" -ArgumentList @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.ATLMFC', '--quiet', '--norestart', '--nocache')
+            Write-Output "::notice title=MFC::installed into $vsver (exit $($p.ExitCode))"
+          }
+          # The project names v143; build it with the toolset this Visual
+          # Studio ships, which is the one MFC was added for.
+          $toolset = if ($vsver -like '18.*') { 'v145' } else { 'v143' }
+          New-Item -ItemType Directory -Force plugins-msvc, obj | Out-Null
+          $failed = $false
+          $jobs = @(
+            @{ name = 'tm_test'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /Foobj\tm_test.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test.dll' },
+            @{ name = 'tm_test_crash_av'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_AV /Foobj\tm_av.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_av.dll' },
+            @{ name = 'tm_test_crash_throw'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_THROW /Foobj\tm_throw.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_throw.dll' },
+            @{ name = 'tm_test_crash_stack'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_STACK /Foobj\tm_stack.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_stack.dll' },
+            @{ name = 'tm_test_crash_stack2'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_STACK /Foobj\tm_stack2.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_stack2.dll' },
+            @{ name = 'tm_test_v1'; cmd = 'cl /nologo /LD /O2 /utf-8 /W3 /Foobj\tm_v1.obj tests\plugins\test_plugin_v1.c gdi32.lib user32.lib /Feplugins-msvc\tm_test_v1.dll' }
+          )
+          $jobs += @{ name = 'PluginDemo'; cmd = "msbuild PluginDemo\PluginDemo.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:SolutionDir=$pwd/" }
+          # Each build runs from its own batch file, which avoids cmd.exe's
+          # quoting rules for a path with spaces.
+          foreach ($j in $jobs) {
+            $bat = "obj\$($j.name).cmd"
+            Set-Content -Path $bat -Encoding ascii -Value "@call `"$vcvars`" >nul", $j.cmd
+            cmd /c $bat
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error title=plugin build::$($j.name) failed"; $failed = $true }
+          }
+          if (Test-Path Bin\x64\Release\plugins\PluginDemo.dll) { Copy-Item Bin\x64\Release\plugins\PluginDemo.dll plugins-msvc\ }
+          foreach ($kind in 'debug', 'release') {
+            New-Item -ItemType Directory -Force "out-$kind\bin\plugins" | Out-Null
+            Copy-Item plugins-msvc\*.dll "out-$kind\bin\plugins\"
+          }
+          $built = (Get-ChildItem plugins-msvc\*.dll | ForEach-Object { $_.Name }) -join ', '
+          Write-Output "::notice title=plugins built::$built"
+          if ($failed) { exit 1 }
+
+      # Starts the real program on the runner's desktop. It opens its window,
+      # toggles details, changes DPI, docks to an edge and slides back,
+      # switches theme, then closes and reports leaks through the exit code
+      # (0 ok, 1 a check failed, 2 leak, 3 could not start). With the MSVC
+      # plugins present it also checks loading, drawing, crash isolation and
+      # unloading of plugins.
+      - name: Smoke test (real window)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          foreach ($kind in 'debug', 'release') {
+            $dir = Join-Path $env:RUNNER_TEMP "smoke-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $exe = "out-$kind\bin\TrafficMonitor.exe"
+            # The debug run also ends explorer to check that the taskbar
+            # window finds the new taskbar (never done outside CI).
+            $env:TM_SMOKE_RESTART_EXPLORER = if ($kind -eq 'debug') { '1' } else { '0' }
+            # The app's own watchdog ends a hung self-test with exit 4 and a
+            # stack; this limit is the backstop.
+            $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test', "`"$dir`"" -PassThru -RedirectStandardError "smoke-$kind.log"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) {
+              Write-Output "::error title=smoke $kind::still running after 5 minutes, ended"
+              Stop-Process -Id $p.Id -Force
+              $p.WaitForExit()
+            }
+            $code = $p.ExitCode
+            "## Smoke test ($kind): exit $code" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content "smoke-$kind.log" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content "smoke-$kind.log"
+            foreach ($l in Select-String -Path "smoke-$kind.log" -Pattern 'FAIL (.*)') {
+              Write-Output "::error title=smoke $kind::$($l.Matches[0].Groups[1].Value)"
+            }
+            $log = (Get-Content "smoke-$kind.log" | Where-Object { $_ -match '\S' }) -join '%0A'
+            if ($code -eq 0) { Write-Output "::notice title=smoke $kind passed (exit 0)::$log" }
+            else { Write-Output "::error title=smoke $kind exit code $code::$log"; $failed = $true }
+            if (-not (Test-Path (Join-Path $dir 'config.ini'))) { Write-Output "::error title=smoke $kind::config.ini was not written"; $failed = $true }
+            $crashlog = Join-Path $dir 'crash.log'
+            if (Test-Path $crashlog) { Write-Output "::error title=smoke $kind crash.log::$((Get-Content $crashlog) -join ' / ')"; $failed = $true }
+            # Every plugin that was built must have been checked.
+            $want = @{
+              'tm_test.dll' = 'ok   plugin tm_test loaded';
+              'tm_test_crash_av.dll' = 'ok   crashing plugin switched off';
+              'tm_test_crash_throw.dll' = 'ok   plugin throwing a C\+\+ exception switched off';
+              'tm_test_crash_stack.dll' = 'ok   stack overflow in tm_test_crash_stack.dll';
+              'tm_test_crash_stack2.dll' = 'ok   stack overflow in tm_test_crash_stack2.dll';
+              'tm_test_v1.dll' = 'ok   API 1 plugin loaded';
+              'PluginDemo.dll' = 'ok   PluginDemo loaded'
+            }
+            # The taskbar window: drawn, and after explorer restarts back
+            # in the new taskbar.
+            if (-not (Select-String -Path "smoke-$kind.log" -Pattern 'ok   taskbar window drawn' -Quiet)) {
+              Write-Output "::error title=smoke $kind::taskbar window was not drawn"; $failed = $true
+            }
+            $embedded = Select-String -Path "smoke-$kind.log" -Pattern 'ok   embedded in the taskbar' -Quiet
+            if ($kind -eq 'debug' -and $embedded -and -not (Select-String -Path "smoke-$kind.log" -Pattern 'ok   taskbar window back in the new taskbar' -Quiet)) {
+              Write-Output "::error title=smoke $kind::no check of the taskbar window after explorer restarted"; $failed = $true
+            }
+            foreach ($f in $want.Keys) {
+              if (Test-Path "out-$kind\bin\plugins\$f") {
+                if (-not (Select-String -Path "smoke-$kind.log" -Pattern $want[$f] -Quiet)) {
+                  Write-Output "::error title=smoke $kind::no passing check for $f"; $failed = $true
+                }
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      # The temperature helper's pipe: only the user it belongs to may talk
+      # to it. Runs the fake helper (no driver needed) as the runner user,
+      # then asks for a reading as a second local user (must be refused)
+      # and as the runner (must get 42.5 °C).
+      - name: Sensor helper access
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          # A fake helper left by the smoke test would answer instead.
+          Get-Process TrafficMonitor -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $root = 'C:\tm-sensor'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Copy-Item out-release\bin\TrafficMonitor.exe $root
+          icacls $root /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+          $exe = Join-Path $root 'TrafficMonitor.exe'
+          $pw = 'Tm!' + [guid]::NewGuid().ToString('N').Substring(0, 16) + 'aA1'
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name tmprobe -Password $secure -AccountNeverExpires | Out-Null
+          try {
+            $cred = New-Object System.Management.Automation.PSCredential('tmprobe', $secure)
+            # The first logon makes the profile, which can take a while.
+            Start-Process cmd.exe -ArgumentList '/c', 'exit 0' -Credential $cred -LoadUserProfile -WorkingDirectory $root -Wait
+            $h = Start-Process $exe -ArgumentList '--sensor-helper', '--fake-sensor' -PassThru
+            Start-Sleep -Seconds 2
+            $other = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Credential $cred -WorkingDirectory $root -Wait -PassThru
+            $oc = $other.ExitCode
+            if ($oc -eq 5) { Write-Output "::notice title=sensor pipe::another user is refused (exit 5)" }
+            else { Write-Output ("::error title=sensor pipe::another user got exit {0} (0x{0:X8}), want 5 (refused)" -f $oc); $failed = $true }
+            $self = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Wait -PassThru -RedirectStandardError probe-self.log
+            $line = (Get-Content probe-self.log -ErrorAction SilentlyContinue) -join ' / '
+            if ($self.ExitCode -eq 0) { Write-Output "::notice title=sensor pipe::the owner gets a reading: $line" }
+            else { Write-Output "::error title=sensor pipe::the owner got exit $($self.ExitCode): $line"; $failed = $true }
+            if (-not $h.WaitForExit(30000)) { Write-Output "::error title=sensor pipe::fake helper did not exit when idle"; Stop-Process -Id $h.Id -Force; $failed = $true }
+          } catch {
+            Write-Output "::error title=sensor pipe::$_"; $failed = $true
+          } finally {
+            Get-Process TrafficMonitor -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name tmprobe -ErrorAction SilentlyContinue
+          }
+          # (the last native command's exit code would otherwise be the step's)
+          exit [int]$failed
+
+      # The real thing: installs the PawnIO driver on this runner (a CI VM,
+      # never a user's machine), checks that it runs the bundled signed
+      # Echo module, then registers the helper task exactly as the menu
+      # does, starts it and asks it for the CPU temperature. A VM may not
+      # expose the thermal registers, so a refused CPU read is reported,
+      # not failed.
+      - name: CPU temperature through PawnIO
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          Get-Process TrafficMonitor -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+          $bin = Resolve-Path out-release\bin
+          $exe = Join-Path $bin 'TrafficMonitor.exe'
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'
+          try {
+            Invoke-WebRequest -UseBasicParsing 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile PawnIO_setup.exe
+            $p = Start-Process .\PawnIO_setup.exe -ArgumentList '-install', '-silent' -Wait -PassThru
+            $ver = (Get-ItemProperty $key -ErrorAction SilentlyContinue).DisplayVersion
+            if ($ver) { Write-Output "::notice title=PawnIO::installed $ver (setup exit $($p.ExitCode))" }
+            else { Write-Output "::error title=PawnIO::not installed (setup exit $($p.ExitCode))"; exit 1 }
+          } catch {
+            Write-Output "::error title=PawnIO::download or setup failed: $_"; exit 1
+          }
+
+          $t = Start-Process $exe -ArgumentList '--pawnio-test' -Wait -PassThru -RedirectStandardError pawnio-test.log
+          $line = (Get-Content pawnio-test.log) -join ' / '
+          if ($t.ExitCode -eq 0) { Write-Output "::notice title=pawnio-test::$line" }
+          else { Write-Output "::error title=pawnio-test exit $($t.ExitCode)::$line"; $failed = $true }
+
+          $task = "TrafficMonitor\SensorHelper-$sid"
+          $r = Start-Process $exe -ArgumentList '--register-sensor-task', "`"$env:RUNNER_TEMP`"" -Wait -PassThru
+          schtasks /Query /TN $task | Out-Null
+          if ($r.ExitCode -eq 0 -and $LASTEXITCODE -eq 0) {
+            Write-Output "::notice title=sensor task::registered"
+            schtasks /Run /TN $task | Out-Null
+            $code = 2
+            for ($i = 0; $i -lt 20 -and $code -eq 2; $i++) {
+              Start-Sleep -Milliseconds 500
+              $pr = Start-Process $exe -ArgumentList '--sensor-probe', $sid -Wait -PassThru -RedirectStandardError probe-real.log
+              $code = $pr.ExitCode
+            }
+            $line = (Get-Content probe-real.log -ErrorAction SilentlyContinue) -join ' / '
+            if ($line -match 'source fake') { Write-Output "::error title=CPU temperature::a fake helper answered, not the task's: $line"; $failed = $true }
+            elseif ($code -eq 0) { Write-Output "::notice title=CPU temperature::read through the task's helper: $line" }
+            elseif ($code -eq 3) { Write-Output "::warning title=CPU temperature::the helper answered but could not read the CPU here: $line" }
+            else { Write-Output "::error title=CPU temperature::helper started by the task not reachable (exit $code): $line"; $failed = $true }
+            $u = Start-Process $exe -ArgumentList '--remove-sensor-task' -Wait -PassThru
+            schtasks /Query /TN $task 2>$null | Out-Null
+            if ($u.ExitCode -eq 0 -and $LASTEXITCODE -ne 0) { Write-Output "::notice title=sensor task::removed" }
+            else { Write-Output "::error title=sensor task::not removed (exit $($u.ExitCode))"; $failed = $true }
+          } else {
+            Write-Output "::error title=sensor task::not registered (exit $($r.ExitCode))"; $failed = $true
+          }
+          exit [int]$failed
+
+      # The update check against the real GitHub API: our own project
+      # (no release yet gives 404, which is fine) and the original project,
+      # whose real release answer must be read and found not newer. A 403
+      # is GitHub's rate limit for the shared runner address: a warning.
+      - name: Update check
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          $exe = 'out-release\bin\TrafficMonitor.exe'
+          foreach ($spec in 'pingg241/TrafficMonitor', 'zhongyang219/TrafficMonitor') {
+            $name = $spec -replace '/', '-'
+            $p = Start-Process $exe -ArgumentList '--update-test', $spec -Wait -PassThru -RedirectStandardError "update-$name.log"
+            $line = (Get-Content "update-$name.log" -ErrorAction SilentlyContinue) -join ' / '
+            if ($p.ExitCode -eq 0) { Write-Output "::notice title=update check $spec::$line" }
+            elseif ($line -match 'HTTP 403') { Write-Output "::warning title=update check $spec::rate limited: $line" }
+            else { Write-Output "::error title=update check $spec exit $($p.ExitCode)::$line"; $failed = $true }
+            if ($spec -like 'zhongyang219/*' -and $p.ExitCode -eq 0 -and $line -notmatch 'is not newer') {
+              Write-Output "::error title=update check $spec::expected the old project's release to be older: $line"; $failed = $true
+            }
+          }
+          exit [int]$failed
+
+      # The new look drawn by Windows' own GDI+ into PNG files (in the
+      # artifact), and the CPU the docked capsule used in the self-test.
+      - name: Render preview and capsule CPU
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          New-Item -ItemType Directory -Force preview | Out-Null
+          $dir = (Resolve-Path preview).Path
+          $p = Start-Process 'out-release\bin\TrafficMonitor.exe' -ArgumentList '--render-preview', "`"$dir`"" -Wait -PassThru -RedirectStandardError preview.log
+          $n = @(Get-ChildItem preview -Filter *.png).Count
+          if ($p.ExitCode -eq 0 -and $n -eq 4) { Write-Output "::notice title=preview::$n images" }
+          else { Write-Output "::error title=preview::exit $($p.ExitCode), $n images: $((Get-Content preview.log) -join ' / ')"; $failed = $true }
+          foreach ($l in Select-String -Path smoke-*.log -Pattern 'cpu while (.*)') {
+            Write-Output "::notice title=capsule CPU $($l.Filename)::$($l.Matches[0].Groups[1].Value)"
+          }
+          exit [int]$failed
+
+      # Faults in our own code are written to crash.log with a minidump.
+      - name: Crash report
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          foreach ($kind in 'debug', 'release') {
+            $dir = Join-Path $env:RUNNER_TEMP "crash-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $p = Start-Process -FilePath "out-$kind\bin\TrafficMonitor.exe" -ArgumentList '--crash-test', "`"$dir`"" -PassThru -Wait
+            $code = '0x{0:X8}' -f $p.ExitCode
+            $logf = Join-Path $dir 'crash.log'
+            $dump = Join-Path $dir 'TrafficMonitor.dmp'
+            $line = if (Test-Path $logf) { (Get-Content $logf) -join ' / ' } else { '(no crash.log)' }
+            $size = if (Test-Path $dump) { (Get-Item $dump).Length } else { 0 }
+            if ($code -eq '0xC0000005' -and $line -match 'exception 0xC0000005' -and $size -gt 0) {
+              Write-Output "::notice title=crash report $kind::exit $code, $line, dump $size bytes"
+            } else {
+              Write-Output "::error title=crash report $kind::exit $code, $line, dump $size bytes"; $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: TrafficMonitor-zig-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            out-release/bin/TrafficMonitor.exe
+            out-debug/bin/TrafficMonitor.exe
+            out-debug/bin/TrafficMonitor.pdb
+            plugins-msvc/*.dll
+            tests.log
+            smoke-*.log
+            probe-*.log
+            pawnio-test.log
+            update-*.log
+            preview.log
+            preview/*.png
+            ${{ runner.temp }}/smoke-*/crash.log
+            ${{ runner.temp }}/smoke-*/TrafficMonitor.dmp
+          if-no-files-found: warn
