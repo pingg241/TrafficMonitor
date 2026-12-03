@@ -58,6 +58,12 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
     加载前核对 SHA-256（写死在 `src/core/sensor.zig`）。这些模块来自 PawnIO.Modules 0.2.11 发布包，LGPL 2.1，
     原样放在 `third_party/pawnio-modules`（含许可证和源码地址）。驱动本身不随程序分发，程序只通过它公开的 IOCTL 接口调用。
   - 没有驱动或读取失败时，退而读 ACPI 热区（`\Thermal Zone Information(*)\Temperature`，很多机器上不准或没有），菜单里会注明。
+- 在线更新：查的是本项目 pingg241/TrafficMonitor 在 GitHub 上的最新正式版本（`api.github.com/repos/pingg241/TrafficMonitor/releases/latest`），
+  在后台线程里查，不卡界面；版本号按 `主.次.修订` 比较（如 `v2.1.0`），版本号在 `build.zig.zon` 里。
+  右键菜单“更新”里可以立即检查、开关“启动时自动检查”（沿用旧版 `[general] check_update_when_start`，每天最多查一次）。
+  有新版本时：自动检查只在托盘提示一次（同一个版本不重复提示，点提示打开下载页），菜单里多出“下载新版本 …”；手动检查弹窗询问是否打开下载页。
+  程序不下载、不替换自己，只用浏览器打开发布页面，并且只打开 `https://github.com/pingg241/TrafficMonitor/releases/...` 这样的地址，
+  别的地址（被篡改的回复等）一律不打开。还没发布过版本时提示“还没有发布过新版本”。
 - 配置：继续读写原来的 `config.ini` 和 `history_traffic.dat`，新增选项放在 `[zig]` 节里。
 
 ## 真机 Windows 测试（GitHub Actions）
@@ -74,5 +80,7 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
 “CPU temperature through PawnIO”一步在 CI 虚拟机上静默安装 PawnIO（只在 CI 里，用户的机器上从不由程序安装），
 用 `--pawnio-test` 检查驱动能运行签名的 Echo 模块，再用 `--register-sensor-task` 走一遍菜单里的建任务流程、启动任务、读温度，
 最后 `--remove-sensor-task` 删除。虚拟机可能不开放温度寄存器，读不到时只记警告。
+“Update check”一步用 `--update-test <owner>/<repo>` 真的去问 GitHub：本项目（没发布版本时返回 404 也算正常）和原项目（读出它的最新版本，应判断为不比本版新）；
+GitHub 对共享 IP 限流（403）只记警告。自检里也会模拟“有新版本”“地址不可信”“没有版本”几种回复，并真的发起一次检查、再取消一次。
 `TrafficMonitor.exe --crash-test <目录>` 故意崩溃一次，CI 检查 `crash.log` 和转储都写出来了。
 前一步失败不影响后面的步骤。只在手动触发或提交信息含 `[windows-ci]`（里程碑完成）时运行。

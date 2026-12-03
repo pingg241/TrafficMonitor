@@ -285,6 +285,28 @@ jobs:
           }
           exit [int]$failed
 
+      # The update check against the real GitHub API: our own project
+      # (no release yet gives 404, which is fine) and the original project,
+      # whose real release answer must be read and found not newer. A 403
+      # is GitHub's rate limit for the shared runner address: a warning.
+      - name: Update check
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          $exe = 'out-release\bin\TrafficMonitor.exe'
+          foreach ($spec in 'pingg241/TrafficMonitor', 'zhongyang219/TrafficMonitor') {
+            $name = $spec -replace '/', '-'
+            $p = Start-Process $exe -ArgumentList '--update-test', $spec -Wait -PassThru -RedirectStandardError "update-$name.log"
+            $line = (Get-Content "update-$name.log" -ErrorAction SilentlyContinue) -join ' / '
+            if ($p.ExitCode -eq 0) { Write-Output "::notice title=update check $spec::$line" }
+            elseif ($line -match 'HTTP 403') { Write-Output "::warning title=update check $spec::rate limited: $line" }
+            else { Write-Output "::error title=update check $spec exit $($p.ExitCode)::$line"; $failed = $true }
+            if ($spec -like 'zhongyang219/*' -and $p.ExitCode -eq 0 -and $line -notmatch 'is not newer') {
+              Write-Output "::error title=update check $spec::expected the old project's release to be older: $line"; $failed = $true
+            }
+          }
+          exit [int]$failed
+
       # Faults in our own code are written to crash.log with a minidump.
       - name: Crash report
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -320,6 +342,7 @@ jobs:
             smoke-*.log
             probe-*.log
             pawnio-test.log
+            update-*.log
             ${{ runner.temp }}/smoke-*/crash.log
             ${{ runner.temp }}/smoke-*/TrafficMonitor.dmp
           if-no-files-found: warn

@@ -33,6 +33,7 @@ pub const Smoke = struct {
     explorer_launched: bool = false,
     // CPU temperature.
     temp_wait: u8 = 0,
+    update_wait: u8 = 0,
 
     fn check(s: *Smoke, ok: bool, comptime what: []const u8, args: anytype) void {
         s.checks += 1;
@@ -334,6 +335,51 @@ pub const Smoke = struct {
         s.check(r != null and r.?.status == .ok and r.?.celsius().? == sensor_helper.fake_celsius, "helper serves the next client after dropping one", .{});
     }
 
+    /// What the app does with each kind of answer, without the network.
+    fn updateOutcomes(s: *Smoke, app: *App) void {
+        var arena: std.heap.ArenaAllocator = .init(app.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cur = core.update.Version.parse(App.version).?;
+        const newer =
+            \\{"tag_name":"v99.0.0","html_url":"https://github.com/pingg241/TrafficMonitor/releases/tag/v99.0.0"}
+        ;
+        app.settings.update_notified.set("");
+        app.onUpdateOutcome(core.update.decide(a, cur, 200, newer, core.update.owner, core.update.repo), false);
+        s.check(std.mem.eql(u8, app.update_tag.slice(), "v99.0.0"), "a newer release is offered in the menu ({s})", .{app.update_tag.slice()});
+        s.check(std.mem.eql(u8, app.settings.update_notified.slice(), "v99.0.0"), "the tray tells about it once", .{});
+        app.balloon = .none;
+        app.onUpdateOutcome(core.update.decide(a, cur, 200, newer, core.update.owner, core.update.repo), false);
+        s.check(app.balloon == .none, "the same release is not told about again", .{});
+        app.openUpdatePage();
+
+        const evil =
+            \\{"tag_name":"v99.0.1","html_url":"https://evil.example/pingg241/TrafficMonitor/releases/tag/v99.0.1"}
+        ;
+        const out = core.update.decide(a, cur, 200, evil, core.update.owner, core.update.repo);
+        s.check(out == .failed and out.failed == .untrusted_page, "a release page off github.com is refused", .{});
+        app.onUpdateOutcome(out, false);
+        s.check(std.mem.eql(u8, app.update_tag.slice(), "v99.0.0"), "a refused answer leaves the menu as it was", .{});
+
+        app.onUpdateOutcome(core.update.decide(a, cur, 404, "{}", core.update.owner, core.update.repo), true);
+        s.check(app.update_tag.slice().len == 0, "no release: nothing offered", .{});
+    }
+
+    /// A real check against api.github.com (no network under Wine: then
+    /// it must come back as failed, not hang).
+    fn waitForUpdate(s: *Smoke, app: *App) void {
+        if (app.update_check == null and app.update_last != null) {
+            s.check(true, "update check reported back ({t}, {d} steps)", .{ app.update_last.?, s.update_wait });
+            return;
+        }
+        s.update_wait += 1;
+        if (s.update_wait >= 75) {
+            s.check(false, "update check reported back within 30 s", .{});
+            return;
+        }
+        s.n -= 1;
+    }
+
     pub fn step(s: *Smoke, app: *App) void {
         const hwnd = app.hwnd.?;
         defer s.n += 1;
@@ -494,6 +540,21 @@ pub const Smoke = struct {
             16 => s.waitForTemp(app),
             17 => s.badRequest(app),
             18 => s.reconnect(),
+            19 => s.updateOutcomes(app),
+            20 => {
+                app.update_last = null;
+                app.startUpdateCheck(true);
+                s.check(app.update_check != null, "update check started on a worker thread", .{});
+                s.update_wait = 0;
+            },
+            21 => s.waitForUpdate(app),
+            22 => {
+                app.startUpdateCheck(false);
+                app.cancelUpdateCheck();
+                s.check(app.update_check == null, "an update check still running can be cancelled", .{});
+                // ...and left running at exit, it is cancelled there.
+                app.startUpdateCheck(false);
+            },
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});

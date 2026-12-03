@@ -9,6 +9,8 @@ const platform = @import("win/platform.zig");
 const sensor_helper = @import("win/sensor_helper.zig");
 const pawnio = @import("win/pawnio.zig");
 const sensor_client = @import("win/sensor_client.zig");
+const update_check = @import("win/update_check.zig");
+const build_options = @import("build_options");
 const core = @import("core");
 const L = w.L;
 
@@ -43,6 +45,10 @@ pub fn main(init: std.process.Init) !u8 {
     var task_dir: ?[]u8 = null;
     defer if (task_dir) |d| init.gpa.free(d);
     var remove_task = false;
+    // `--update-test <owner>/<repo>`: ask GitHub for that project's latest
+    // release and print what the update check makes of it (CI).
+    var update_spec: ?[]u8 = null;
+    defer if (update_spec) |d| init.gpa.free(d);
     {
         var it = try init.minimal.args.iterateAllocator(init.gpa);
         defer it.deinit();
@@ -68,11 +74,15 @@ pub fn main(init: std.process.Init) !u8 {
                 task_dir = try init.gpa.dupe(u8, d);
             } else if (std.mem.eql(u8, arg, "--remove-sensor-task")) {
                 remove_task = true;
+            } else if (std.mem.eql(u8, arg, "--update-test")) {
+                const d = it.next() orelse return 64;
+                update_spec = try init.gpa.dupe(u8, d);
             }
         }
     }
 
     if (probe_sid) |sid| return sensor_helper.probe(sid);
+    if (update_spec) |spec| return update_check.selfTest(init.gpa, spec, build_options.version);
     if (task_dir != null or remove_task) {
         const r = if (task_dir) |d| sensor_client.registerTask(init.gpa, d) else sensor_client.unregisterTask(init.gpa);
         return switch (r) {

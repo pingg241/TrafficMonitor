@@ -360,6 +360,9 @@ pub const SM_CXSMICON = 49;
 pub const SM_CYSMICON = 50;
 pub const MB_OK: u32 = 0;
 pub const MB_ICONINFORMATION: u32 = 0x40;
+pub const MB_YESNO: u32 = 0x4;
+pub const IDYES: i32 = 6;
+pub const IDNO: i32 = 7;
 pub const MB_ICONWARNING: u32 = 0x30;
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -405,6 +408,7 @@ pub extern "kernel32" fn GetModuleHandleW(name: ?LPCWSTR) callconv(.winapi) ?HIN
 pub extern "kernel32" fn GetModuleFileNameW(module: ?HINSTANCE, buf: [*]u16, size: u32) callconv(.winapi) u32;
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 pub extern "kernel32" fn GetLocaleInfoEx(locale: ?LPCWSTR, lctype: u32, data: ?[*]u16, len: i32) callconv(.winapi) i32;
+pub extern "kernel32" fn GetSystemTimeAsFileTime(ft: *FILETIME) callconv(.winapi) void;
 pub extern "kernel32" fn GetSystemTimes(idle: *FILETIME, kernel: *FILETIME, user: *FILETIME) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GlobalMemoryStatusEx(buf: *MEMORYSTATUSEX) callconv(.winapi) BOOL;
 pub extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) BOOL;
@@ -783,6 +787,33 @@ pub extern "pdh" fn PdhCloseQuery(query: *anyopaque) callconv(.winapi) u32;
 pub fn ctlCode(device_type: u32, function: u32) u32 {
     return (device_type << 16) | (function << 2);
 }
+
+// --- Update check (WinHTTP) ---------------------------------------------------
+
+pub const HINTERNET = *opaque {};
+pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
+pub extern "kernel32" fn AcquireSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
+pub extern "kernel32" fn ReleaseSRWLockExclusive(lock: *SRWLOCK) callconv(.winapi) void;
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+pub const WINHTTP_FLAG_SECURE: u32 = 0x00800000;
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
+pub const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+pub const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+pub const WM_USER: u32 = 0x0400;
+pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+pub extern "winhttp" fn WinHttpOpen(agent: ?LPCWSTR, access: u32, proxy: ?LPCWSTR, bypass: ?LPCWSTR, flags: u32) callconv(.winapi) ?HINTERNET;
+pub extern "winhttp" fn WinHttpConnect(session: HINTERNET, server: LPCWSTR, port: u16, reserved: u32) callconv(.winapi) ?HINTERNET;
+pub extern "winhttp" fn WinHttpOpenRequest(connect: HINTERNET, verb: ?LPCWSTR, object: ?LPCWSTR, version: ?LPCWSTR, referrer: ?LPCWSTR, accept: ?*const ?LPCWSTR, flags: u32) callconv(.winapi) ?HINTERNET;
+pub extern "winhttp" fn WinHttpSendRequest(req: HINTERNET, headers: ?LPCWSTR, headers_len: u32, optional: ?*anyopaque, optional_len: u32, total_len: u32, context: usize) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpReceiveResponse(req: HINTERNET, reserved: ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpQueryHeaders(req: HINTERNET, info: u32, name: ?LPCWSTR, buf: ?*anyopaque, len: *u32, index: ?*u32) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpReadData(req: HINTERNET, buf: [*]u8, len: u32, read: *u32) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpSetTimeouts(h: HINTERNET, resolve: i32, connect: i32, send: i32, receive: i32) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpSetOption(h: HINTERNET, option: u32, buf: ?*const anyopaque, len: u32) callconv(.winapi) BOOL;
+pub extern "winhttp" fn WinHttpCloseHandle(h: HINTERNET) callconv(.winapi) BOOL;
 
 pub const gdip = struct {
     pub const Status = i32;

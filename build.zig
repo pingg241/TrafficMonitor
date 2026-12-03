@@ -22,6 +22,7 @@ const core_test_files = [_][]const u8{
     "src/core/plugin_host.zig",
     "src/core/taskbar_layout.zig",
     "src/core/sensor.zig",
+    "src/core/update.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and
@@ -59,10 +60,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "core", .module = core }},
     });
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "kernel32", "pdh" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "kernel32", "pdh", "winhttp" }) |lib|
             exe_mod.linkSystemLibrary(lib, .{});
         exe_mod.addWin32ResourceFile(.{ .file = b.path("res/app.rc") });
     }
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    exe_mod.addOptions("build_options", build_options);
     const exe = b.addExecutable(.{ .name = "TrafficMonitor", .root_module = exe_mod });
     exe.subsystem = .windows;
     b.installArtifact(exe);
@@ -131,7 +135,7 @@ fn addModuleTest(
     const mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
     if (core) |c| mod.addImport("core", c) else addGuard(b, mod, target);
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "pdh" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "pdh", "winhttp" }) |lib|
             mod.linkSystemLibrary(lib, .{});
     }
     const t = b.addTest(.{

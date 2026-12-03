@@ -118,6 +118,17 @@ pub const Id = enum {
     temp_alert_title,
     temp_alert,
     temp_no_driver_hint,
+    menu_update,
+    update_check_now,
+    update_check_at_start,
+    update_download,
+    update_title,
+    update_available,
+    update_up_to_date,
+    update_no_release,
+    update_failed,
+    update_checking,
+    update_balloon,
 };
 
 const Entry = struct { Id, []const u8, []const u8 };
@@ -232,6 +243,17 @@ const entries = [_]Entry{
     .{ .temp_alert_title, "CPU 温度过高", "CPU is hot" },
     .{ .temp_alert, "CPU 温度已到 {s}。", "The CPU has reached {s}." },
     .{ .temp_no_driver_hint, "读取 CPU 温度需要先安装 PawnIO 驱动。安装完成后，再回到这个菜单选“允许读取温度”。", "Reading the CPU temperature needs the PawnIO driver. Install it, then come back to this menu and choose \"Allow temperature reading\"." },
+    .{ .menu_update, "更新", "Updates" },
+    .{ .update_check_now, "立即检查更新", "Check for updates now" },
+    .{ .update_check_at_start, "启动时自动检查（每天一次）", "Check automatically (once a day)" },
+    .{ .update_download, "下载新版本 {s}…", "Download version {s}…" },
+    .{ .update_title, "TrafficMonitor 更新", "TrafficMonitor update" },
+    .{ .update_available, "有新版本 {s}，当前是 {c}。\n\n要打开下载页面吗？下载和安装由你自己完成。", "Version {s} is available (this is {c}).\n\nOpen the download page? You download and install it yourself." },
+    .{ .update_up_to_date, "已是最新版本（{c}）。", "You have the latest version ({c})." },
+    .{ .update_no_release, "还没有发布过新版本。", "No version has been released yet." },
+    .{ .update_failed, "检查更新失败，请检查网络后重试。", "Could not check for updates. Check the network and try again." },
+    .{ .update_checking, "正在检查更新…", "Checking for updates…" },
+    .{ .update_balloon, "新版本 {s} 已发布，点这里打开下载页面。", "Version {s} is out. Click here to open the download page." },
     .{ .click_through_hint, "鼠标穿透已开启，可从托盘图标的菜单中关闭。", "Click-through is on. Turn it off from the tray icon's menu." },
 };
 

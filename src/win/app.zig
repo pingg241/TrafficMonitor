@@ -14,6 +14,8 @@ const history_window = @import("history_window.zig");
 const plugins_mod = @import("plugins.zig");
 const taskbar_mod = @import("taskbar.zig");
 const sensor_client = @import("sensor_client.zig");
+const update_check = @import("update_check.zig");
+const build_options = @import("build_options");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -25,11 +27,13 @@ const log = std.log.scoped(.app);
 
 pub const class_name = L("TrafficMonitorZigWnd");
 
-const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, smoke = 6, _ };
+const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, smoke = 6, update = 7, _ };
 
 const WM_TRAY = w.WM_APP + 1;
 /// Sent by a second instance to bring this one forward.
 pub const WM_SHOW_EXISTING = w.WM_APP + 2;
+/// An update check finished; lParam is the `update_check.Check`.
+pub const WM_UPDATE_DONE = w.WM_APP + 3;
 const GWLP_USERDATA: i32 = -21;
 
 const snap_threshold_dip = 12;
@@ -71,6 +75,9 @@ const Cmd = enum(u16) {
     temp_get_driver,
     temp_allow,
     temp_remove,
+    update_download,
+    update_check_now,
+    update_at_start,
     _,
 
     const opacity_base = 200;
@@ -152,6 +159,15 @@ pub const App = struct {
     temps: ?*sensor_client.Temps = null,
     last_temp_alert_ns: ?u64 = null,
     temp_was_hot: bool = false,
+    /// What the last tray balloon was about (a click on it acts on that).
+    balloon: enum { none, plugin, temperature, update } = .none,
+    /// An update check in flight, and the newer release found, if any.
+    update_check: ?*update_check.Check = null,
+    update_ids: u32 = 0,
+    update_tag: core.settings.FixedString(40) = .{},
+    update_page: core.settings.FixedString(300) = .{},
+    /// The last check's outcome, for the self-test.
+    update_last: ?std.meta.Tag(core.update.Outcome) = null,
 
     up_buf: [32]u8 = undefined,
     down_buf: [32]u8 = undefined,
@@ -209,6 +225,7 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         const gpa = app.gpa;
+        app.cancelUpdateCheck();
         if (app.taskbar) |tb| tb.destroy();
         app.taskbar = null;
         app.stopTemps();
@@ -275,6 +292,10 @@ pub const App = struct {
         app.addTray();
         _ = w.SetTimer(hwnd, @backingInt(Timer.sample), app.settings.monitor_time_span, null);
         _ = w.SetTimer(hwnd, @backingInt(Timer.housekeeping), 2000, null);
+        // The first automatic update check waits until the desktop has
+        // settled; then it is looked at every ten minutes (at most one
+        // check a day).
+        if (app.smoke == null) _ = w.SetTimer(hwnd, @backingInt(Timer.update), 15_000, null);
         if (!app.settings.hide_main_window) _ = w.ShowWindow(hwnd, w.SW_SHOWNOACTIVATE);
         if (app.dock_edge != .none) app.scheduleHide();
         if (app.smoke) |*sm| {
@@ -445,6 +466,7 @@ pub const App = struct {
         const n = @min(msg.len, t.szInfo.len - 1);
         @memcpy(t.szInfo[0..n], msg[0..n]);
         t.szInfo[n] = 0;
+        app.balloon = .plugin;
         const title = i18n.get(app.lang, .plugin_notification);
         const tn = @min(title.len, t.szInfoTitle.len - 1);
         @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
@@ -503,6 +525,7 @@ pub const App = struct {
         t.dwInfoFlags = w.NIIF_INFO;
         const n = std.unicode.wtf8ToWtf16Le(t.szInfo[0 .. t.szInfo.len - 1], msg) catch 0;
         t.szInfo[n] = 0;
+        app.balloon = .temperature;
         const title = i18n.get(app.lang, .temp_alert_title);
         const tn = @min(title.len, t.szInfoTitle.len - 1);
         @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
@@ -1004,6 +1027,7 @@ pub const App = struct {
         if (app.pluginMenu()) |pm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(pm), t(app, .menu_plugins));
         if (app.taskbarMenu()) |tm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(tm), t(app, .menu_taskbar));
         if (app.temperatureMenu()) |tm| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(tm), t(app, .menu_temperature));
+        if (app.updateMenu()) |um| _ = w.AppendMenuW(menu, w.MF_POPUP, @intFromPtr(um), t(app, .menu_update));
         _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
 
         _ = w.AppendMenuW(menu, w.MF_STRING | check(st.always_on_top), @backingInt(Cmd.always_on_top), t(app, .menu_always_on_top));
@@ -1316,6 +1340,9 @@ pub const App = struct {
             .temp_get_driver => sensor_client.openDriverPage(),
             .temp_allow => app.allowTemps(),
             .temp_remove => app.removeTemps(),
+            .update_download => app.openUpdatePage(),
+            .update_check_now => app.startUpdateCheck(true),
+            .update_at_start => app.toggle(&st.check_update_when_start),
             .theme_system, .theme_dark, .theme_light => |c| {
                 st.theme = switch (c) {
                     .theme_dark => .dark,
@@ -1434,6 +1461,7 @@ pub const App = struct {
     fn onTray(app: *App, lp: w.LPARAM) void {
         switch (w.loword(lp)) {
             w.WM_RBUTTONUP => app.showMenu(),
+            w.NIN_BALLOONUSERCLICK => if (app.balloon == .update) app.openUpdatePage(),
             w.WM_LBUTTONDBLCLK => {
                 app.settings.hide_main_window = !app.settings.hide_main_window;
                 app.updateVisibility();
@@ -1441,6 +1469,168 @@ pub const App = struct {
             },
             else => {},
         }
+    }
+
+    // --- Updates ---------------------------------------------------------------
+
+    pub const version = build_options.version;
+
+    fn currentVersion() core.update.Version {
+        return core.update.Version.parse(version) orelse .{};
+    }
+
+    fn unixSeconds() i64 {
+        var ft: w.FILETIME = undefined;
+        w.GetSystemTimeAsFileTime(&ft);
+        // 100 ns steps since 1601.
+        return @as(i64, @intCast(ft.toU64() / 10_000_000)) - 11_644_473_600;
+    }
+
+    fn autoCheckUpdate(app: *App) void {
+        const st = &app.settings;
+        if (!st.check_update_when_start or app.update_check != null) return;
+        const now = unixSeconds();
+        if (!core.update.due(st.update_last_check, now)) return;
+        st.update_last_check = now;
+        app.saveSettings();
+        app.startUpdateCheck(false);
+    }
+
+    /// Starts a check on a worker thread; `onUpdateDone` gets the answer.
+    pub fn startUpdateCheck(app: *App, manual: bool) void {
+        if (app.update_check) |c| {
+            // One at a time; a click while one runs makes it speak up.
+            if (manual) c.manual = true;
+            return;
+        }
+        app.update_check = update_check.Check.start(app.gpa, app.hwnd, WM_UPDATE_DONE, app.nextUpdateId(), manual, core.update.owner, core.update.repo, version) catch |e| {
+            log.warn("update check not started: {t}", .{e});
+            if (manual) _ = app.updateBox(.update_failed, "", w.MB_OK | w.MB_ICONWARNING);
+            return;
+        };
+    }
+
+    fn nextUpdateId(app: *App) u32 {
+        app.update_ids +%= 1;
+        return app.update_ids;
+    }
+
+    pub fn cancelUpdateCheck(app: *App) void {
+        const c = app.update_check orelse return;
+        app.update_check = null;
+        c.cancel();
+        c.destroy();
+    }
+
+    fn onUpdateDone(app: *App, id: usize, c: *update_check.Check) void {
+        // A check that was cancelled has already been freed: only the
+        // current one is looked at.
+        const cur = app.update_check orelse return;
+        if (cur != c or cur.id != id) return;
+        app.update_check = null;
+        const manual = c.manual;
+        var arena: std.heap.ArenaAllocator = .init(app.gpa);
+        defer arena.deinit();
+        app.onUpdateOutcome(c.finish(arena.allocator(), currentVersion()), manual);
+    }
+
+    /// Acts on a check's outcome: remembers a newer release for the menu,
+    /// tells about it once in the tray (automatic checks) or in a message
+    /// box (when the user asked).
+    pub fn onUpdateOutcome(app: *App, out: core.update.Outcome, manual: bool) void {
+        app.update_last = out;
+        switch (out) {
+            .available => |rel| {
+                app.update_tag.set(rel.tag);
+                app.update_page.set(rel.page);
+            },
+            .up_to_date, .no_release => {
+                app.update_tag.set("");
+                app.update_page.set("");
+            },
+            .failed => |f| log.info("update check failed: {t}", .{f}),
+        }
+        switch (out) {
+            .available => |rel| log.info("update: {s} is available", .{rel.tag}),
+            .up_to_date => |rel| log.info("update: latest is {s}", .{rel.tag}),
+            .no_release => log.info("update: no release published", .{}),
+            .failed => {},
+        }
+        if (manual) {
+            switch (out) {
+                .available => |rel| if (app.updateBox(.update_available, rel.tag, w.MB_YESNO | w.MB_ICONINFORMATION) == w.IDYES) app.openUpdatePage(),
+                .up_to_date => _ = app.updateBox(.update_up_to_date, "", w.MB_OK | w.MB_ICONINFORMATION),
+                .no_release => _ = app.updateBox(.update_no_release, "", w.MB_OK | w.MB_ICONINFORMATION),
+                .failed => _ = app.updateBox(.update_failed, "", w.MB_OK | w.MB_ICONWARNING),
+            }
+            return;
+        }
+        if (core.update.shouldNotify(out, app.settings.update_notified.slice())) {
+            app.settings.update_notified.set(out.available.tag);
+            app.saveSettings();
+            app.notifyUpdate(out.available.tag);
+        }
+    }
+
+    fn notifyUpdate(app: *App, tag: []const u8) void {
+        if (!app.tray_added) return; // the menu still offers it
+        var mb: [200]u8 = undefined;
+        const msg = fillIn(&mb, i18n.utf8(app.lang, .update_balloon), "{s}", tag);
+        var t = app.tray;
+        t.uFlags = w.NIF_INFO;
+        t.dwInfoFlags = w.NIIF_INFO | w.NIIF_NOSOUND;
+        const n = std.unicode.wtf8ToWtf16Le(t.szInfo[0 .. t.szInfo.len - 1], msg) catch 0;
+        t.szInfo[n] = 0;
+        const title = i18n.get(app.lang, .update_title);
+        const tn = @min(title.len, t.szInfoTitle.len - 1);
+        @memcpy(t.szInfoTitle[0..tn], title[0..tn]);
+        t.szInfoTitle[tn] = 0;
+        app.balloon = .update;
+        _ = w.Shell_NotifyIconW(w.NIM_MODIFY, &t);
+    }
+
+    /// A message box about updates: `{s}` is the new tag, `{c}` this
+    /// program's version. In the self-test it is only logged.
+    fn updateBox(app: *App, comptime id: i18n.Id, tag: []const u8, flags: u32) i32 {
+        var b1: [400]u8 = undefined;
+        var b2: [400]u8 = undefined;
+        const a = fillIn(&b1, i18n.utf8(app.lang, id), "{s}", tag);
+        const text = fillIn(&b2, a, "{c}", version);
+        if (app.smoke != null) {
+            log.info("update box: {s}", .{text});
+            return w.IDNO;
+        }
+        const wide = std.unicode.wtf8ToWtf16LeAllocZ(app.gpa, text) catch return 0;
+        defer app.gpa.free(wide);
+        return w.MessageBoxW(app.hwnd, wide, i18n.get(app.lang, .update_title), flags);
+    }
+
+    /// Opens the release page in the browser, after checking once more
+    /// that it is this project's page on github.com.
+    pub fn openUpdatePage(app: *App) void {
+        const page = app.update_page.slice();
+        if (!core.update.pageOk(page, core.update.owner, core.update.repo)) return;
+        if (app.smoke != null) {
+            log.info("would open {s}", .{page});
+            return;
+        }
+        var buf: [320]u16 = undefined;
+        _ = w.ShellExecuteW(null, w.L("open"), utf16z(&buf, page), null, null, w.SW_SHOWNORMAL);
+    }
+
+    fn updateMenu(app: *App) ?w.HMENU {
+        const lang = app.lang;
+        const menu = w.CreatePopupMenu() orelse return null;
+        if (app.update_tag.slice().len > 0) {
+            var lb: [120]u8 = undefined;
+            var wb: [120]u16 = undefined;
+            _ = w.AppendMenuW(menu, w.MF_STRING, @backingInt(Cmd.update_download), utf16z(&wb, fillIn(&lb, i18n.utf8(lang, .update_download), "{s}", app.update_tag.slice())));
+            _ = w.AppendMenuW(menu, w.MF_SEPARATOR, 0, null);
+        }
+        const busy = app.update_check != null;
+        _ = w.AppendMenuW(menu, w.MF_STRING | (if (busy) w.MF_GRAYED else 0), @backingInt(Cmd.update_check_now), i18n.get(lang, if (busy) .update_checking else .update_check_now));
+        _ = w.AppendMenuW(menu, w.MF_STRING | check(app.settings.check_update_when_start), @backingInt(Cmd.update_at_start), i18n.get(lang, .update_check_at_start));
+        return menu;
     }
 
     // --- Information boxes -------------------------------------------------------
@@ -1553,6 +1743,7 @@ pub const App = struct {
         if (app.taskbar) |tb| tb.destroy();
         app.taskbar = null;
         app.stopTemps();
+        app.cancelUpdateCheck();
         app.removeTray();
         app.saveSettings();
         app.saveHistory();
@@ -1569,6 +1760,10 @@ pub const App = struct {
                     app.collapse();
                 },
                 .housekeeping => app.housekeeping(),
+                .update => {
+                    _ = w.SetTimer(app.hwnd.?, @backingInt(Timer.update), 10 * 60 * 1000, null);
+                    app.autoCheckUpdate();
+                },
                 .drag => app.onDragTimer(),
                 .smoke => if (app.smoke) |*sm| sm.step(app),
                 _ => return null,
@@ -1586,6 +1781,7 @@ pub const App = struct {
             w.WM_LBUTTONDBLCLK => app.onDoubleClick(),
             w.WM_RBUTTONUP => if (!app.pluginMouse(.right_click)) app.showMenu(),
             WM_TRAY => app.onTray(lp),
+            WM_UPDATE_DONE => app.onUpdateDone(wp, @ptrFromInt(@as(usize, @bitCast(lp)))),
             WM_SHOW_EXISTING => {
                 app.settings.hide_main_window = false;
                 app.updateVisibility();

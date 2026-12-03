@@ -170,6 +170,13 @@ pub const Settings = struct {
     /// has been moved, the task must be registered again.
     sensor_task_exe: FixedString(1024) = .{},
 
+    // Updates
+    check_update_when_start: bool = true,
+    /// Unix seconds of the last automatic check (at most one a day).
+    update_last_check: i64 = 0,
+    /// The newest release the tray has already told about.
+    update_notified: FixedString(40) = .{},
+
     pub const hw_cpu: u32 = 1;
 
     pub fn cpuTempOn(s: *const Settings) bool {
@@ -230,6 +237,9 @@ pub const Settings = struct {
         .cpu_temp_tip_enable = Key{ .section = "notify_tip", .name = "cpu_temperature_tip_enable" },
         .cpu_temp_tip_value = Key{ .section = "notify_tip", .name = "cpu_temperature_tip_value" },
         .sensor_task_exe = Key{ .section = "zig", .name = "sensor_task_exe" },
+        .check_update_when_start = Key{ .section = "general", .name = "check_update_when_start" },
+        .update_last_check = Key{ .section = "zig", .name = "update_last_check" },
+        .update_notified = Key{ .section = "zig", .name = "update_notified" },
     };
 
     comptime {

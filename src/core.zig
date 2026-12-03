@@ -18,3 +18,4 @@ pub const guard = @import("core/guard.zig");
 pub const plugin_host = @import("core/plugin_host.zig");
 pub const taskbar_layout = @import("core/taskbar_layout.zig");
 pub const sensor = @import("core/sensor.zig");
+pub const update = @import("core/update.zig");
