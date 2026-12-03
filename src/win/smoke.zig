@@ -125,6 +125,8 @@ pub const Smoke = struct {
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});
                 s.check(app.model.memory != null, "memory read", .{});
+                const t = app.model.todayTotals();
+                log.info("selection={any} rx_rate={d} tx_rate={d} today_down={d} today_up={d} cpu={?d:.1}", .{ app.model.selection, app.model.rx_rate, app.model.tx_rate, t.down_bytes, t.up_bytes, app.model.cpu_percent });
                 log.info("{d} checks, {d} failed", .{ s.checks, s.failures });
                 _ = w.KillTimer(hwnd, 6);
                 _ = w.DestroyWindow(hwnd);
