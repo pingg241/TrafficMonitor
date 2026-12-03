@@ -68,8 +68,20 @@ jobs:
         id: plugins
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsver = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
           $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          # PluginDemo is an MFC DLL; the runner's Visual Studio may come
+          # without MFC, so add it (for the newest toolset) when missing.
+          $mfc = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (-not $mfc) {
+            $p = Start-Process -Wait -PassThru -FilePath "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe" -ArgumentList @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.ATLMFC', '--quiet', '--norestart', '--nocache')
+            Write-Output "::notice title=MFC::installed into $vsver (exit $($p.ExitCode))"
+          }
+          # The project names v143; build it with the toolset this Visual
+          # Studio ships, which is the one MFC was added for.
+          $toolset = if ($vsver -like '18.*') { 'v145' } else { 'v143' }
           New-Item -ItemType Directory -Force plugins-msvc, obj | Out-Null
           $failed = $false
           $jobs = @(
@@ -78,7 +90,7 @@ jobs:
             @{ name = 'tm_test_crash_throw'; cmd = 'cl /nologo /LD /EHsc /O2 /utf-8 /W3 /DTM_CRASH_THROW /Foobj\tm_throw.obj tests\plugins\test_plugin.cpp /Feplugins-msvc\tm_test_crash_throw.dll' },
             @{ name = 'tm_test_v1'; cmd = 'cl /nologo /LD /O2 /utf-8 /W3 /Foobj\tm_v1.obj tests\plugins\test_plugin_v1.c gdi32.lib user32.lib /Feplugins-msvc\tm_test_v1.dll' }
           )
-          $jobs += @{ name = 'PluginDemo'; cmd = "msbuild PluginDemo\PluginDemo.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=$pwd/" }
+          $jobs += @{ name = 'PluginDemo'; cmd = "msbuild PluginDemo\PluginDemo.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:SolutionDir=$pwd/" }
           # Each build runs from its own batch file, which avoids cmd.exe's
           # quoting rules for a path with spaces.
           foreach ($j in $jobs) {
