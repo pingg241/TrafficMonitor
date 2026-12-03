@@ -63,10 +63,24 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) {
         for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "kernel32", "pdh", "winhttp" }) |lib|
             exe_mod.linkSystemLibrary(lib, .{});
-        exe_mod.addWin32ResourceFile(.{ .file = b.path("res/app.rc") });
+    }
+    // `-Dversion=2.1.0` (the release workflow passes the tag's version)
+    // overrides build.zig.zon's. It goes into the program, where the update
+    // check compares it with the newest release, and into the file's
+    // version resource.
+    const version = b.option([]const u8, "version", "Version to build in (default: build.zig.zon's)") orelse @import("build.zig.zon").version;
+    const fixed = fileVersion(version) orelse std.debug.panic("bad -Dversion '{s}': want 1 to 4 numbers up to 65535, like 2.1.0 or 2.1.0-beta.1", .{version});
+    if (target.result.os.tag == .windows) {
+        const gen = b.addWriteFiles();
+        _ = gen.add("version.rch", b.fmt(
+            \\#define TM_VERSION_NUM {d},{d},{d},{d}
+            \\#define TM_VERSION_STR "{s}"
+            \\
+        , .{ fixed[0], fixed[1], fixed[2], fixed[3], version }));
+        exe_mod.addWin32ResourceFile(.{ .file = b.path("res/app.rc"), .include_paths = &.{gen.getDirectory()} });
     }
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    build_options.addOption([]const u8, "version", version);
     exe_mod.addOptions("build_options", build_options);
     const exe = b.addExecutable(.{ .name = "TrafficMonitor", .root_module = exe_mod });
     exe.subsystem = .windows;
@@ -120,7 +134,7 @@ pub fn build(b: *std.Build) void {
     if (test_target.result.os.tag == .windows) {
         const test_core = b.createModule(.{ .root_source_file = b.path("src/core.zig"), .target = test_target, .optimize = optimize });
         addGuard(b, test_core, test_target);
-        for (win_test_files) |path| addModuleTest(b, test_step, path, test_target, optimize, test_filters, test_core);
+        for (win_test_files) |path| addModuleTest(b, test_step, path, test_target, optimize, test_filters, .{ .core = test_core, .options = build_options });
     }
 }
 
@@ -131,10 +145,13 @@ fn addModuleTest(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     filters: []const []const u8,
-    core: ?*std.Build.Module,
+    win: ?struct { core: *std.Build.Module, options: *std.Build.Step.Options },
 ) void {
     const mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
-    if (core) |c| mod.addImport("core", c) else addGuard(b, mod, target);
+    if (win) |x| {
+        mod.addImport("core", x.core);
+        mod.addOptions("build_options", x.options);
+    } else addGuard(b, mod, target);
     if (target.result.os.tag == .windows) {
         for ([_][]const u8{ "user32", "gdi32", "gdiplus", "shell32", "iphlpapi", "advapi32", "dwmapi", "pdh", "winhttp" }) |lib|
             mod.linkSystemLibrary(lib, .{});
@@ -148,6 +165,32 @@ fn addModuleTest(
     // Report every test, not just failures.
     run.has_side_effects = true;
     step.dependOn(&run.step);
+}
+
+/// The four numbers of a version for the resource file, or null when the
+/// text is not one the update check can compare (core/update.zig's
+/// Version.parse): an optional v, 1 to 4 dot-separated numbers and an
+/// optional -suffix of letters, digits and dots. The resource keeps each
+/// number in 16 bits.
+fn fileVersion(text: []const u8) ?[4]u16 {
+    var s = text;
+    if (s.len > 0 and (s[0] == 'v' or s[0] == 'V')) s = s[1..];
+    if (s.len == 0 or s.len > 40) return null;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return null;
+    const dash = std.mem.indexOfScalar(u8, s, '-');
+    if (dash) |d| {
+        const tail = s[d + 1 ..];
+        if (tail.len == 0 or std.mem.indexOfScalar(u8, tail, '-') != null) return null;
+    }
+    var out: [4]u16 = .{ 0, 0, 0, 0 };
+    var it = std.mem.splitScalar(u8, s[0 .. dash orelse s.len], '.');
+    var n: usize = 0;
+    while (it.next()) |p| : (n += 1) {
+        if (n == out.len or p.len == 0) return null;
+        for (p) |c| if (!std.ascii.isDigit(c)) return null;
+        out[n] = std.fmt.parseInt(u16, p, 10) catch return null;
+    }
+    return out;
 }
 
 /// The structured exception handler that plugin calls run under

@@ -1,19 +1,34 @@
 name: Zig Windows tests
 
-# Runs only when asked: from the Actions tab (workflow_dispatch), or for a
+# Runs only when asked: from the Actions tab (workflow_dispatch), for a
 # pushed commit whose message contains "[windows-ci]", which is how a
-# finished milestone is marked. Other pushes start no job.
+# finished milestone is marked, or from the release workflow
+# (zig-release.yml), which passes the commit and the version to build in.
+# Other pushes start no job.
 on:
   workflow_dispatch:
   push:
     branches: ['claude/zig-rewrite-*']
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
+      version:
+        description: Version to build in (-Dversion)
+        type: string
+        required: true
+
+permissions:
+  contents: read
 
 env:
   ZIG_VERSION: 0.17.1
 
 jobs:
   windows:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[windows-ci]')
+    if: github.event_name == 'workflow_dispatch' || inputs.version != '' || contains(github.event.head_commit.message, '[windows-ci]')
     # windows-latest has the Windows 11 taskbar; windows-2022 the classic
     # one, where the taskbar window shrinks the task list.
     strategy:
@@ -27,6 +42,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -58,13 +75,19 @@ jobs:
           Write-Output "::notice title=unit tests::$($lines -join '%0A')"
           exit $code
 
+      # A release run builds its version in, so the update check below and
+      # the self-test run the very version that is released.
       - name: Build (Debug and ReleaseSmall)
         id: build
         if: ${{ !cancelled() }}
+        env:
+          TM_VERSION: ${{ inputs.version }}
         run: |
-          zig build --color off -Dtarget=x86_64-windows-gnu -p out-debug
+          $vopt = @()
+          if ($env:TM_VERSION) { $vopt = @("-Dversion=$env:TM_VERSION"); Write-Output "::notice title=build::version $env:TM_VERSION" }
+          zig build --color off -Dtarget=x86_64-windows-gnu @vopt -p out-debug
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::Debug build failed"; exit 1 }
-          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -p out-release
+          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall @vopt -p out-release
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::ReleaseSmall build failed"; exit 1 }
 
       # The self-test plugins and the old PluginDemo, built with MSVC like

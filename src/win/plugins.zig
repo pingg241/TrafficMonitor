@@ -384,7 +384,8 @@ fn ownerH(h: *const abi.Host) *Plugins {
     return impl.owner;
 }
 
-const app_version = L("2.0.0");
+/// What GetVersion tells plugins: the version this build was made as.
+const app_version = std.unicode.utf8ToUtf16LeStringLiteral(@import("build_options").version);
 
 const host_vtable: abi.Host.VTable = .{
     .GetAPIVersion = struct {

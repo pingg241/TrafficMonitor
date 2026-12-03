@@ -10,6 +10,7 @@
 zig build                          # 调试版，带内存泄漏检查
 zig build -Doptimize=ReleaseSmall  # 发布版
 zig build -Dtest-plugins=true      # 同时构建自检用的测试插件（放到 zig-out/bin/plugins）
+zig build -Dversion=2.1.0          # 指定写进程序的版本号（默认取 build.zig.zon），格式不对时直接报错
 ```
 
 生成的程序在 `zig-out/bin/TrafficMonitor.exe`。
@@ -67,7 +68,7 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
     原样放在 `third_party/pawnio-modules`（含许可证和源码地址）。驱动本身不随程序分发，程序只通过它公开的 IOCTL 接口调用。
   - 没有驱动或读取失败时，退而读 ACPI 热区（`\Thermal Zone Information(*)\Temperature`，很多机器上不准或没有），菜单里会注明。
 - 在线更新：查的是本项目 pingg241/TrafficMonitor 在 GitHub 上的最新正式版本（`api.github.com/repos/pingg241/TrafficMonitor/releases/latest`），
-  在后台线程里查，不卡界面；版本号按 `主.次.修订` 比较（如 `v2.1.0`），版本号在 `build.zig.zon` 里。
+  在后台线程里查，不卡界面；版本号按 `主.次.修订` 比较（如 `v2.1.0`），版本号默认取 `build.zig.zon`，发布时由标签决定（见下面“发布”）。
   右键菜单“更新”里可以立即检查、开关“启动时自动检查”（沿用旧版 `[general] check_update_when_start`，每天最多查一次）。
   有新版本时：自动检查只在托盘提示一次（同一个版本不重复提示，点提示打开下载页），菜单里多出“下载新版本 …”；手动检查弹窗询问是否打开下载页。
   程序不下载、不替换自己，只用浏览器打开发布页面，并且只打开 `https://github.com/pingg241/TrafficMonitor/releases/...` 这样的地址，
@@ -96,3 +97,20 @@ GitHub 对共享 IP 限流（403）只记警告。自检里也会模拟“有新
 “Render preview and capsule CPU”一步用 `--render-preview` 出预览图（放进构建产物），并把自检量到的 CPU 打印出来。
 `TrafficMonitor.exe --crash-test <目录>` 故意崩溃一次，CI 检查 `crash.log` 和转储都写出来了。
 前一步失败不影响后面的步骤。只在手动触发或提交信息含 `[windows-ci]`（里程碑完成）时运行。
+
+## 发布（GitHub Actions）
+
+`.github/workflows/zig-release.yml` 负责发布，只用工作流自带的 `GITHUB_TOKEN`：
+
+- 推送 `v*` 标签（如 `git tag v2.1.0 && git push origin v2.1.0`）就发布这个版本，并标为最新版本（latest），
+  在线更新查的正是它；带后缀的标签（如 `v2.1.0-beta.1`）发成预发布版本，在线更新不会提示。
+- 也可以在 Actions 页选 “Zig release” → “Run workflow”，填一个已经存在的标签；默认只建草稿，取消勾选 draft 才正式发布。
+- 先检查标签：格式必须是在线更新能比较的版本号（`v` 加 1 到 4 段数字，可带 `-后缀`），每段不超过 65535；
+  这个标签还没有任何发布（包括草稿），已有就直接失败，不会覆盖。同一个标签同时只跑一次。
+- 然后在标签指向的提交上完整跑一遍上面的 Windows 测试（两种 runner，版本号用标签的），每一步都会跑完，任何一步失败就不发布。
+- 测试全过后构建 ReleaseSmall x64，核对 exe 的文件版本就是标签的版本，打包成 `TrafficMonitor-<标签>-x64.zip`
+  （程序、`pawnio` 模块及其 LGPL 许可证、项目许可证、说明），另附 `SHA256SUMS.txt`。
+  发布说明取 `.github/release-notes/<标签>.md`（没有就用一句默认说明），后面附上 SHA-256。
+- 正式发布后再把附件下载回来核对 SHA-256，确认 GitHub 的最新版本就是这个标签，
+  并编一个 1.0.0 版的程序真的去检查更新，必须提示有新版本（被限流只记警告）。
+- 写进程序的版本号来自 `-Dversion`，同时写进 exe 的文件版本信息和插件看到的版本（`GetVersion`）。
