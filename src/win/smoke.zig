@@ -121,6 +121,33 @@ pub const Smoke = struct {
                     app.redraw();
                 }
                 s.check(app.renderer.dc != null, "redraws in every theme", .{});
+                app.showHistory();
+                s.check(app.history_win != null, "history window opened", .{});
+            },
+            7 => {
+                const hw = app.history_win orelse return;
+                s.check(w.IsWindowVisible(hw.hwnd.?) != 0, "history window is visible", .{});
+                s.check(hw.paints > 0, "history window painted ({d} frames)", .{hw.paints});
+                // Opening it again brings back the same window.
+                app.showHistory();
+                s.check(app.history_win == hw, "history window is reused", .{});
+                hw.paints = 0;
+                hw.step(-1);
+                hw.setView(.year);
+                hw.hover = .{ .bar = 0 };
+                _ = w.UpdateWindow(hw.hwnd.?);
+                s.check(hw.view == .year and hw.paints > 0, "year view painted", .{});
+                hw.setView(.month);
+                hw.hover = .{ .cell = 10 };
+                hw.goToday();
+                s.check(!hw.canStep(1), "cannot page past the current month", .{});
+                _ = w.UpdateWindow(hw.hwnd.?);
+                _ = hw.onKey(w.VK_ESCAPE);
+            },
+            8 => {
+                s.check(app.history_win == null, "Esc closed the history window", .{});
+                // Left open at exit, it must still be cleaned up.
+                app.showHistory();
             },
             else => {
                 s.check(app.sample_count >= 3, "sampled {d} times", .{app.sample_count});

@@ -10,6 +10,7 @@ const sys = @import("sys.zig");
 const platform = @import("platform.zig");
 const render = @import("render.zig");
 const smoke_mod = @import("smoke.zig");
+const history_window = @import("history_window.zig");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -117,6 +118,9 @@ pub const App = struct {
     menu_owner: ?w.HWND = null,
     sample_count: u32 = 0,
     smoke: ?smoke_mod.Smoke = null,
+    /// The traffic history window while it is open; it clears this itself
+    /// when it closes.
+    history_win: ?*history_window.HistoryWindow = null,
 
     up_buf: [32]u8 = undefined,
     down_buf: [32]u8 = undefined,
@@ -324,6 +328,7 @@ pub const App = struct {
             .light => false,
         };
         app.accent = platform.accentColor();
+        if (app.history_win) |hw| hw.applyTheme();
     }
 
     // --- Sampling and drawing ------------------------------------------------
@@ -349,6 +354,7 @@ pub const App = struct {
         }
         app.redraw();
         app.updateTrayTip();
+        if (app.history_win) |hw| hw.refresh();
     }
 
     fn unitOptions(app: *const App) units.Options {
@@ -873,32 +879,12 @@ pub const App = struct {
         _ = w.MessageBoxW(null, buf, i18n.get(app.lang, title), w.MB_OK | w.MB_ICONINFORMATION);
     }
 
-    fn showHistory(app: *App) void {
-        var out: std.Io.Writer.Allocating = .init(app.gpa);
-        defer out.deinit();
-        app.writeHistory(&out.writer) catch return;
-        app.messageBox(.history_title, out.written());
-    }
-
-    fn writeHistory(app: *App, wr: *std.Io.Writer) !void {
-        const m = &app.model;
-        const today = m.today orelse sys.localDate();
-        var a: [32]u8 = undefined;
-        var b: [32]u8 = undefined;
-        const t = m.todayTotals();
-        const mo = m.monthTotals();
-        try wr.print("{s}:  ↑ {s}   ↓ {s}\n", .{ i18n.utf8(app.lang, .label_today), units.formatSize(&a, t.up_bytes, .{}), units.formatSize(&b, t.down_bytes, .{}) });
-        try wr.print("{s}:  ↑ {s}   ↓ {s}\n\n", .{ i18n.utf8(app.lang, .label_month), units.formatSize(&a, mo.up_bytes, .{}), units.formatSize(&b, mo.down_bytes, .{}) });
-        try wr.print("{s}\n", .{i18n.utf8(app.lang, .history_last_days)});
-        var day: i32 = 0;
-        while (day < 7) : (day += 1) {
-            const d = today.addDays(-day);
-            const rec = m.history.get(d) orelse core.history.Record{ .date = d };
-            try wr.print("{d:0>4}/{d:0>2}/{d:0>2}    ↑ {s}    ↓ {s}\n", .{
-                d.year,                                       d.month, d.day,
-                units.formatSize(&a, rec.up_kib * 1024, .{}), units.formatSize(&b, rec.down_kib * 1024, .{}),
-            });
-        }
+    pub fn showHistory(app: *App) void {
+        if (app.history_win) |hw| return hw.bringToFront();
+        app.history_win = history_window.HistoryWindow.open(app) catch |e| blk: {
+            log.warn("opening the history window failed: {t}", .{e});
+            break :blk null;
+        };
     }
 
     fn showConnectionInfo(app: *App) void {
@@ -988,6 +974,7 @@ pub const App = struct {
     }
 
     fn onDestroy(app: *App) void {
+        if (app.history_win) |hw| hw.close();
         if (app.menu_owner) |o| _ = w.DestroyWindow(o);
         app.menu_owner = null;
         inline for (comptime @typeInfo(Timer).@"enum".field_names) |name| _ = w.KillTimer(app.hwnd.?, @intFromEnum(@field(Timer, name)));

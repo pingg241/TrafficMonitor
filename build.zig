@@ -16,6 +16,7 @@ const core_test_files = [_][]const u8{
     "src/core/i18n.zig",
     "src/core/model.zig",
     "src/core/store.zig",
+    "src/core/calendar.zig",
 };
 
 /// Windows-only modules; their tests only build for a Windows target and
@@ -23,6 +24,7 @@ const core_test_files = [_][]const u8{
 const win_test_files = [_][]const u8{
     "src/win/w32.zig",
     "src/win/sys.zig",
+    "src/win/history_window.zig",
 };
 
 pub fn build(b: *std.Build) void {

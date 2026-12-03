@@ -12,3 +12,4 @@ pub const snap = @import("core/snap.zig");
 pub const i18n = @import("core/i18n.zig");
 pub const model = @import("core/model.zig");
 pub const store = @import("core/store.zig");
+pub const calendar = @import("core/calendar.zig");

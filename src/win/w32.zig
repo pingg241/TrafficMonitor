@@ -247,6 +247,11 @@ comptime {
 // --- Constants -----------------------------------------------------------------
 
 pub const WS_POPUP: u32 = 0x80000000;
+pub const WS_OVERLAPPED: u32 = 0x00000000;
+pub const WS_CAPTION: u32 = 0x00C00000;
+pub const WS_SYSMENU: u32 = 0x00080000;
+pub const WS_MINIMIZEBOX: u32 = 0x00020000;
+pub const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
 pub const WS_EX_TOPMOST: u32 = 0x00000008;
 pub const WS_EX_TRANSPARENT: u32 = 0x00000020;
 pub const WS_EX_TOOLWINDOW: u32 = 0x00000080;
@@ -258,6 +263,7 @@ pub const GWL_EXSTYLE: i32 = -20;
 pub const SW_HIDE = 0;
 pub const SW_SHOWNOACTIVATE = 4;
 pub const SW_SHOWNORMAL = 1;
+pub const SW_RESTORE = 9;
 
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
@@ -287,6 +293,13 @@ pub const WM_CAPTURECHANGED = 0x0215;
 pub const WM_POWERBROADCAST = 0x0218;
 pub const WM_DPICHANGED = 0x02E0;
 pub const WM_APP = 0x8000;
+pub const WM_PAINT = 0x000F;
+pub const WM_ERASEBKGND = 0x0014;
+pub const WM_SETCURSOR = 0x0020;
+pub const WM_KEYDOWN = 0x0100;
+pub const WM_MOUSEWHEEL = 0x020A;
+pub const WM_NCDESTROY = 0x0082;
+pub const WM_ACTIVATE = 0x0006;
 pub const PBT_APMRESUMEAUTOMATIC = 0x0012;
 pub const PBT_APMRESUMESUSPEND = 0x0007;
 pub const HTCLIENT = 1;
@@ -316,8 +329,30 @@ pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 pub const ULW_ALPHA: u32 = 0x2;
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+pub const SRCCOPY: u32 = 0x00CC0020;
+pub const VK_ESCAPE = 0x1B;
+pub const VK_PRIOR = 0x21;
+pub const VK_NEXT = 0x22;
+pub const VK_HOME = 0x24;
+pub const VK_LEFT = 0x25;
+pub const VK_UP = 0x26;
+pub const VK_RIGHT = 0x27;
+pub const VK_DOWN = 0x28;
+pub const LOCALE_IFIRSTDAYOFWEEK: u32 = 0x100C;
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+
+pub const PAINTSTRUCT = extern struct {
+    hdc: ?HDC = null,
+    fErase: BOOL = 0,
+    rcPaint: RECT = .{},
+    fRestore: BOOL = 0,
+    fIncUpdate: BOOL = 0,
+    rgbReserved: [32]u8 = @splat(0),
+};
 pub const IMAGE_ICON: u32 = 1;
 pub const LR_DEFAULTCOLOR: u32 = 0;
+pub const LR_SHARED: u32 = 0x00008000;
 pub const SM_CXSMICON = 49;
 pub const SM_CYSMICON = 50;
 pub const MB_OK: u32 = 0;
@@ -364,6 +399,7 @@ pub fn L(comptime s: []const u8) [:0]const u16 {
 pub extern "kernel32" fn GetModuleHandleW(name: ?LPCWSTR) callconv(.winapi) ?HINSTANCE;
 pub extern "kernel32" fn GetModuleFileNameW(module: ?HINSTANCE, buf: [*]u16, size: u32) callconv(.winapi) u32;
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+pub extern "kernel32" fn GetLocaleInfoEx(locale: ?LPCWSTR, lctype: u32, data: ?[*]u16, len: i32) callconv(.winapi) i32;
 pub extern "kernel32" fn GetSystemTimes(idle: *FILETIME, kernel: *FILETIME, user: *FILETIME) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GlobalMemoryStatusEx(buf: *MEMORYSTATUSEX) callconv(.winapi) BOOL;
 pub extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) BOOL;
@@ -397,6 +433,16 @@ pub extern "user32" fn LoadCursorW(inst: ?HINSTANCE, name: usize) callconv(.wina
 pub extern "user32" fn LoadImageW(inst: ?HINSTANCE, name: usize, kind: u32, cx: i32, cy: i32, flags: u32) callconv(.winapi) ?HANDLE;
 pub extern "user32" fn DestroyIcon(icon: HICON) callconv(.winapi) BOOL;
 pub extern "user32" fn GetCursorPos(pt: *POINT) callconv(.winapi) BOOL;
+pub extern "user32" fn BeginPaint(hwnd: HWND, ps: *PAINTSTRUCT) callconv(.winapi) ?HDC;
+pub extern "user32" fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) callconv(.winapi) BOOL;
+pub extern "user32" fn InvalidateRect(hwnd: ?HWND, rect: ?*const RECT, erase: BOOL) callconv(.winapi) BOOL;
+pub extern "user32" fn GetClientRect(hwnd: HWND, rect: *RECT) callconv(.winapi) BOOL;
+pub extern "user32" fn AdjustWindowRectEx(rect: *RECT, style: u32, menu: BOOL, ex_style: u32) callconv(.winapi) BOOL;
+pub extern "user32" fn SetCursor(cursor: ?HCURSOR) callconv(.winapi) ?HCURSOR;
+pub extern "user32" fn ScreenToClient(hwnd: HWND, pt: *POINT) callconv(.winapi) BOOL;
+pub extern "user32" fn UpdateWindow(hwnd: HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn SetWindowTextW(hwnd: HWND, text: LPCWSTR) callconv(.winapi) BOOL;
+pub extern "user32" fn IsIconic(hwnd: HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn GetAsyncKeyState(vk: i32) callconv(.winapi) i16;
 pub const VK_LBUTTON = 0x01;
 pub const VK_RBUTTON = 0x02;
@@ -435,6 +481,7 @@ pub extern "kernel32" fn LoadLibraryW(name: LPCWSTR) callconv(.winapi) ?HINSTANC
 
 pub extern "gdi32" fn CreateCompatibleDC(hdc: ?HDC) callconv(.winapi) ?HDC;
 pub extern "gdi32" fn DeleteDC(hdc: HDC) callconv(.winapi) BOOL;
+pub extern "gdi32" fn BitBlt(dst: HDC, x: i32, y: i32, cx: i32, cy: i32, src: ?HDC, x1: i32, y1: i32, rop: u32) callconv(.winapi) BOOL;
 pub extern "gdi32" fn CreateDIBSection(hdc: ?HDC, info: *const BITMAPINFO, usage: u32, bits: *?*anyopaque, section: ?HANDLE, offset: u32) callconv(.winapi) ?HBITMAP;
 pub extern "gdi32" fn SelectObject(hdc: HDC, obj: HGDIOBJ) callconv(.winapi) ?HGDIOBJ;
 pub extern "gdi32" fn DeleteObject(obj: HGDIOBJ) callconv(.winapi) BOOL;
@@ -460,6 +507,7 @@ pub extern "advapi32" fn RegDeleteKeyValueW(key: HKEY, sub: ?LPCWSTR, value: ?LP
 
 // --- dwmapi ---------------------------------------------------------------------
 
+pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
 pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL) callconv(.winapi) i32;
 
 // --- GDI+ flat API ----------------------------------------------------------------
