@@ -141,6 +141,8 @@ jobs:
             if ($code -eq 0) { Write-Output "::notice title=smoke $kind passed (exit 0)::$log" }
             else { Write-Output "::error title=smoke $kind exit code $code::$log"; $failed = $true }
             if (-not (Test-Path (Join-Path $dir 'config.ini'))) { Write-Output "::error title=smoke $kind::config.ini was not written"; $failed = $true }
+            $crashlog = Join-Path $dir 'crash.log'
+            if (Test-Path $crashlog) { Write-Output "::error title=smoke $kind crash.log::$((Get-Content $crashlog) -join ' / ')"; $failed = $true }
             # Every plugin that was built must have been checked.
             $want = @{
               'tm_test.dll' = 'ok   plugin tm_test loaded';

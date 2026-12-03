@@ -68,28 +68,52 @@ const page_size = 4096;
 
 extern "kernel32" fn VirtualQuery(addr: usize, info: *MemoryInfo, len: usize) callconv(.winapi) usize;
 extern "kernel32" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *u32) callconv(.winapi) i32;
+extern "kernel32" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn SetThreadStackGuarantee(size: *u32) callconv(.winapi) i32;
 
-/// What the CRT's `_resetstkoflw` does: puts PAGE_GUARD back on the
-/// lowest committed page of this thread's stack. Called once the stack has
-/// unwound, so the current frame is far above that page.
+/// Stack kept free for handling a stack overflow. Without it the guard
+/// region is a single page; after one overflow that page is all there is
+/// below a re-armed guard, too little to dispatch the next exception, and
+/// the process dies.
+pub const stack_guarantee: u32 = 64 * 1024;
+
+/// Call once on each thread that calls into plugins.
+pub fn prepareThread() void {
+    if (!enabled) return;
+    var g: u32 = stack_guarantee;
+    if (SetThreadStackGuarantee(&g) == 0) std.log.scoped(.guard).warn("no stack guarantee", .{});
+}
+
+/// What the CRT's `_resetstkoflw` does: puts the guard region (as large as
+/// the thread's stack guarantee) back on the lowest committed pages of this
+/// thread's stack. Called once the stack has unwound, so the current frame
+/// is far above them.
 fn rearmStackGuard() bool {
     var probe: u8 = 0;
     const sp = @intFromPtr(&probe);
     var mi: MemoryInfo = undefined;
     if (VirtualQuery(sp, &mi, @sizeOf(MemoryInfo)) == 0) return false;
-    var p = mi.allocation_base;
-    while (p < sp) {
+    const bottom = mi.allocation_base;
+
+    var guarantee: u32 = 0; // 0 only asks for the current value
+    _ = SetThreadStackGuarantee(&guarantee);
+    const region = @max(std.mem.alignForward(usize, guarantee, page_size), page_size);
+    // The highest place for the guard: below the current page.
+    const highest = std.mem.alignBackward(usize, sp, page_size) -| region;
+    if (highest < bottom + page_size) return false;
+
+    var p = bottom;
+    while (p < highest) {
         if (VirtualQuery(p, &mi, @sizeOf(MemoryInfo)) == 0) return false;
         if (mi.state == MEM_COMMIT) break;
         p = mi.base + mi.region_size;
     }
-    if (mi.state != MEM_COMMIT) return false;
-    if (mi.protect & PAGE_GUARD != 0) return true;
-    // Not with the current frame right above it.
-    if (mi.base + page_size * 4 > sp) return false;
+    if (mi.state == MEM_COMMIT and mi.protect & PAGE_GUARD != 0) return true;
+    if (p > highest) return false;
+    _ = VirtualAlloc(p, region, MEM_COMMIT, PAGE_READWRITE);
     var old: u32 = 0;
-    const ok = VirtualProtect(mi.base, page_size, PAGE_READWRITE | PAGE_GUARD, &old) != 0;
-    std.log.scoped(.guard).info("stack guard page re-armed: {}", .{ok});
+    const ok = VirtualProtect(p, region, PAGE_READWRITE | PAGE_GUARD, &old) != 0;
+    std.log.scoped(.guard).info("stack guard re-armed ({d} KB at stack base + {d} KB): {}", .{ region / 1024, (p - bottom) / 1024, ok });
     return ok;
 }
 

@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const w = @import("win/w32.zig");
 const app_mod = @import("win/app.zig");
 const crash = @import("win/crash.zig");
+const core = @import("core");
 const L = w.L;
 
 pub const std_options: std.Options = .{
@@ -18,6 +19,8 @@ pub const std_options: std.Options = .{
 pub const panic = std.debug.FullPanic(crash.panic);
 
 pub fn main(init: std.process.Init) !u8 {
+    // Room to handle a plugin's stack overflow (and the next one).
+    core.guard.prepareThread();
     // `--smoke-test <dir>`: self-test with config in <dir>, used by CI.
     // `--crash-test <dir>`: crash on purpose, for the crash report test.
     var smoke_dir: ?[]u8 = null;

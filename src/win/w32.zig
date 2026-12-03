@@ -549,7 +549,6 @@ pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL)
 
 // --- GDI+ flat API ----------------------------------------------------------------
 
-
 // --- Taskbar window ----------------------------------------------------------
 
 pub const WS_CHILD: u32 = 0x40000000;
@@ -613,7 +612,6 @@ pub extern "kernel32" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) callc
 pub extern "kernel32" fn TerminateProcess(h: HANDLE, code: u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
 pub extern "kernel32" fn CreateProcessW(app: ?LPCWSTR, cmd: ?[*:0]u16, pattrs: ?*anyopaque, tattrs: ?*anyopaque, inherit: BOOL, flags: u32, env: ?*anyopaque, dir: ?LPCWSTR, si: *STARTUPINFOW, pi: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
-
 
 // --- Crash reports -----------------------------------------------------------
 
