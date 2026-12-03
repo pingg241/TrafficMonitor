@@ -7,10 +7,25 @@ const app_mod = @import("win/app.zig");
 const L = w.L;
 
 pub const std_options: std.Options = .{
-    .log_level = if (builtin.mode == .debug) .debug else .warn,
+    .log_level = if (builtin.mode == .debug) .debug else .info,
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
+    // `--smoke-test <dir>`: self-test with config in <dir>, used by CI.
+    var smoke_dir: ?[]u8 = null;
+    defer if (smoke_dir) |d| init.gpa.free(d);
+    {
+        var it = try init.minimal.args.iterateAllocator(init.gpa);
+        defer it.deinit();
+        _ = it.skip();
+        while (it.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--smoke-test")) {
+                const d = it.next() orelse return 64;
+                smoke_dir = try init.gpa.dupe(u8, d);
+            }
+        }
+    }
+
     // Per-monitor DPI awareness is also declared in the manifest; this call
     // covers being started without it (e.g. `zig build run`).
     if (w.LoadLibraryW(L("user32.dll"))) |user32| {
@@ -19,6 +34,8 @@ pub fn main(init: std.process.Init) !void {
             _ = f(w.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
     }
+
+    if (smoke_dir) |d| return smokeTest(init.io, d);
 
     // One instance per user session: a second start shows the first one.
     const mutex = w.CreateMutexW(null, w.FALSE, L("Local\\TrafficMonitorZig.Instance"));
@@ -29,19 +46,52 @@ pub fn main(init: std.process.Init) !void {
         if (w.FindWindowW(app_mod.class_name, null)) |other| {
             _ = w.PostMessageW(other, app_mod.WM_SHOW_EXISTING, 0, 0);
         }
-        return;
+        return 0;
     }
 
-    const app = try app_mod.App.init(init.gpa, init.io);
+    const app = try app_mod.App.init(init.gpa, init.io, .{});
     defer app.deinit();
     try app.createWindow();
 
+    runLoop();
+    std.log.debug("message loop ended, cleaning up", .{});
+    return 0;
+}
+
+fn runLoop() void {
     var msg: w.MSG = .{};
     while (w.GetMessageW(&msg, null, 0, 0) > 0) {
         _ = w.TranslateMessage(&msg);
         _ = w.DispatchMessageW(&msg);
     }
-    std.log.debug("message loop ended, cleaning up", .{});
+}
+
+/// Exit codes: 0 all checks passed, 1 a check failed, 2 memory leaked,
+/// 3 the app could not start.
+fn smokeTest(io: std.Io, dir: []const u8) u8 {
+    // Its own leak-checking allocator, so leaks show in the exit code in
+    // every build mode.
+    var dbg: std.heap.DebugAllocator(.{}) = .init;
+    var failures: u32 = 0;
+    {
+        const app = app_mod.App.init(dbg.allocator(), io, .{ .config_dir = dir, .smoke_test = true }) catch |e| {
+            std.log.err("smoke: start failed: {t}", .{e});
+            return 3;
+        };
+        defer app.deinit();
+        app.createWindow() catch |e| {
+            std.log.err("smoke: window failed: {t}", .{e});
+            return 3;
+        };
+        runLoop();
+        failures = if (app.smoke) |s| s.failures else 1;
+    }
+    if (dbg.deinit() == .leak) {
+        std.log.err("smoke: memory leaked", .{});
+        return 2;
+    }
+    std.log.info("smoke: done, {d} failed checks, no leaks", .{failures});
+    return if (failures == 0) 0 else 1;
 }
 
 test {

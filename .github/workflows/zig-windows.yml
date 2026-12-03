@@ -1,0 +1,101 @@
+name: Zig Windows tests
+
+# Runs only when asked: from the Actions tab (workflow_dispatch), or for a
+# pushed commit whose message contains "[windows-ci]", which is how a
+# finished milestone is marked. Other pushes start no job.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/zig-rewrite-*']
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[windows-ci]')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      # Each source file is its own test program, and the build runs every
+      # one of them even when another fails to compile or crashes. Every
+      # module's result is listed in the summary and as an annotation.
+      - name: Unit tests (every module)
+        id: tests
+        run: |
+          zig build test --summary all --color off 2>&1 | Tee-Object -FilePath tests.log
+          $code = $LASTEXITCODE
+          "## Unit tests" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path tests.log -Pattern 'run test|Build Summary' | ForEach-Object { $_.Line } >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          foreach ($m in Select-String -Path tests.log -Pattern 'run test (\S+) (.*)') {
+            $name = $m.Matches[0].Groups[1].Value
+            $rest = $m.Matches[0].Groups[2].Value
+            if ($rest -match 'fail|crash|error|timeout') { Write-Output "::error title=test $name::$rest" }
+            elseif ($rest -match 'pass') { Write-Output "::notice title=test $name::$rest" }
+          }
+          $total = Select-String -Path tests.log -Pattern 'Build Summary.*' | Select-Object -Last 1
+          if ($total) { Write-Output "::notice title=unit tests::$($total.Line.Trim())" }
+          exit $code
+
+      - name: Build (Debug and ReleaseSmall)
+        id: build
+        if: ${{ !cancelled() }}
+        run: |
+          zig build --color off -p out-debug
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::Debug build failed"; exit 1 }
+          zig build --color off -Doptimize=ReleaseSmall -p out-release
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=build::ReleaseSmall build failed"; exit 1 }
+
+      # Starts the real program on the runner's desktop. It opens its window,
+      # toggles details, changes DPI, docks to an edge and slides back,
+      # switches theme, then closes and reports leaks through the exit code
+      # (0 ok, 1 a check failed, 2 leak, 3 could not start).
+      - name: Smoke test (real window)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $failed = $false
+          foreach ($kind in 'debug', 'release') {
+            $dir = Join-Path $env:RUNNER_TEMP "smoke-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $exe = "out-$kind\bin\TrafficMonitor.exe"
+            $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test', "`"$dir`"" -PassThru -Wait -RedirectStandardError "smoke-$kind.log"
+            $code = $p.ExitCode
+            "## Smoke test ($kind): exit $code" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content "smoke-$kind.log" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content "smoke-$kind.log"
+            foreach ($l in Select-String -Path "smoke-$kind.log" -Pattern 'FAIL (.*)') {
+              Write-Output "::error title=smoke $kind::$($l.Matches[0].Groups[1].Value)"
+            }
+            foreach ($l in Select-String -Path "smoke-$kind.log" -Pattern '(interface|monitor|dpi=).*') {
+              Write-Output "::notice title=smoke $kind info::$($l.Matches[0].Value)"
+            }
+            if ($code -eq 0) { Write-Output "::notice title=smoke $kind::passed, no leaks" }
+            else { Write-Output "::error title=smoke $kind::exit code $code"; $failed = $true }
+            if (-not (Test-Path (Join-Path $dir 'config.ini'))) { Write-Output "::error title=smoke $kind::config.ini was not written"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: TrafficMonitor-zig-${{ github.sha }}
+          path: |
+            out-release/bin/TrafficMonitor.exe
+            out-debug/bin/TrafficMonitor.exe
+            out-debug/bin/TrafficMonitor.pdb
+            tests.log
+            smoke-*.log
+          if-no-files-found: warn

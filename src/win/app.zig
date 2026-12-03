@@ -9,6 +9,7 @@ const core = @import("core");
 const sys = @import("sys.zig");
 const platform = @import("platform.zig");
 const render = @import("render.zig");
+const smoke_mod = @import("smoke.zig");
 const units = core.units;
 const snap = core.snap;
 const i18n = core.i18n;
@@ -20,7 +21,7 @@ const log = std.log.scoped(.app);
 
 pub const class_name = L("TrafficMonitorZigWnd");
 
-const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, _ };
+const Timer = enum(usize) { sample = 1, animate = 2, hide_delay = 3, housekeeping = 4, drag = 5, smoke = 6, _ };
 
 const WM_TRAY = w.WM_APP + 1;
 /// Sent by a second instance to bring this one forward.
@@ -67,6 +68,13 @@ const Cmd = enum(u16) {
 const Anim = struct { from: Rect, to: Rect, start_ns: u64 };
 const Drag = struct { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32, moved: bool = false };
 
+pub const Options = struct {
+    /// Use this folder for config and history instead of the usual one.
+    config_dir: ?[]const u8 = null,
+    /// Run the self-test in `smoke.zig` and quit.
+    smoke_test: bool = false,
+};
+
 pub const App = struct {
     gpa: Allocator,
     io: Io,
@@ -107,17 +115,19 @@ pub const App = struct {
     last_history_save_ns: u64 = 0,
     get_dpi_for_window: ?w.GetDpiForWindowFn = null,
     menu_owner: ?w.HWND = null,
+    sample_count: u32 = 0,
+    smoke: ?smoke_mod.Smoke = null,
 
     up_buf: [32]u8 = undefined,
     down_buf: [32]u8 = undefined,
     cpu_buf: [16]u8 = undefined,
     mem_buf: [32]u8 = undefined,
 
-    pub fn init(gpa: Allocator, io: Io) !*App {
+    pub fn init(gpa: Allocator, io: Io, opt: Options) !*App {
         const hinst = w.GetModuleHandleW(null) orelse return error.NoModule;
         const lang = i18n.fromLangId(w.GetUserDefaultUILanguage());
 
-        const dir_path = try platform.configDir(gpa, io);
+        const dir_path = if (opt.config_dir) |d| try gpa.dupe(u8, d) else try platform.configDir(gpa, io);
         errdefer gpa.free(dir_path);
         var dir = try Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
         errdefer dir.close(io);
@@ -154,6 +164,7 @@ pub const App = struct {
             .renderer = renderer,
         };
         app.model.history = history;
+        if (opt.smoke_test) app.smoke = .{};
         if (w.LoadLibraryW(L("user32.dll"))) |user32| {
             app.get_dpi_for_window = @ptrCast(w.GetProcAddress(user32, "GetDpiForWindow"));
         }
@@ -225,6 +236,7 @@ pub const App = struct {
         _ = w.SetTimer(hwnd, @intFromEnum(Timer.housekeeping), 2000, null);
         if (!app.settings.hide_main_window) _ = w.ShowWindow(hwnd, w.SW_SHOWNOACTIVATE);
         if (app.dock_edge != .none) app.scheduleHide();
+        if (app.smoke != null) _ = w.SetTimer(hwnd, @intFromEnum(Timer.smoke), smoke_mod.step_ms, null);
     }
 
     fn windowDpi(app: *App) u32 {
@@ -237,7 +249,7 @@ pub const App = struct {
         return @intCast(w.GetDeviceCaps(dc, w.LOGPIXELSY));
     }
 
-    fn sizeForDpi(app: *const App, dpi: u32) [2]i32 {
+    pub fn sizeForDpi(app: *const App, dpi: u32) [2]i32 {
         const s = @as(f32, @floatFromInt(dpi)) / w.USER_DEFAULT_SCREEN_DPI;
         return .{
             @intFromFloat(@round(render.Layout.width * s)),
@@ -245,11 +257,11 @@ pub const App = struct {
         };
     }
 
-    fn scale(app: *const App) f32 {
+    pub fn scale(app: *const App) f32 {
         return @as(f32, @floatFromInt(app.dpi)) / w.USER_DEFAULT_SCREEN_DPI;
     }
 
-    fn stripPx(app: *const App) i32 {
+    pub fn stripPx(app: *const App) i32 {
         return @max(2, @as(i32, @intFromFloat(@round(strip_dip * app.scale()))));
     }
 
@@ -291,12 +303,12 @@ pub const App = struct {
         return app.settings.edge_auto_hide and !app.settings.mouse_penetrate;
     }
 
-    fn setWindowRect(app: *App, r: Rect) void {
+    pub fn setWindowRect(app: *App, r: Rect) void {
         app.current = r;
         _ = w.SetWindowPos(app.hwnd.?, null, r.left, r.top, r.width(), r.height(), w.SWP_NOZORDER | w.SWP_NOACTIVATE);
     }
 
-    fn applyStyles(app: *App) void {
+    pub fn applyStyles(app: *App) void {
         const hwnd = app.hwnd.?;
         var ex: u32 = @truncate(@as(usize, @bitCast(w.GetWindowLongPtrW(hwnd, w.GWL_EXSTYLE))));
         if (app.settings.mouse_penetrate) ex |= w.WS_EX_TRANSPARENT else ex &= ~w.WS_EX_TRANSPARENT;
@@ -305,7 +317,7 @@ pub const App = struct {
         _ = w.SetWindowPos(hwnd, if (topmost) w.HWND_TOPMOST else w.HWND_NOTOPMOST, 0, 0, 0, 0, w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOACTIVATE | w.SWP_FRAMECHANGED);
     }
 
-    fn refreshTheme(app: *App) void {
+    pub fn refreshTheme(app: *App) void {
         app.dark = switch (app.settings.theme) {
             .system => platform.systemDark(),
             .dark => true,
@@ -322,6 +334,7 @@ pub const App = struct {
             break :blk &.{};
         };
         const now = app.clock.nowNs();
+        app.sample_count +%= 1;
         app.model.tick(app.gpa, &app.settings, .{
             .now_ns = now,
             .date = sys.localDate(),
@@ -349,7 +362,7 @@ pub const App = struct {
         };
     }
 
-    fn redraw(app: *App) void {
+    pub fn redraw(app: *App) void {
         const hwnd = app.hwnd orelse return;
         const m = &app.model;
         const opt = app.unitOptions();
@@ -393,7 +406,7 @@ pub const App = struct {
 
     /// Recomputes the size after a DPI or content change, keeping the
     /// window docked if it was.
-    fn relayout(app: *App) void {
+    pub fn relayout(app: *App) void {
         const size = app.sizeForDpi(app.dpi);
         var r = app.shown;
         r.right = r.left + size[0];
@@ -424,7 +437,7 @@ pub const App = struct {
 
     // --- Docking and animation -----------------------------------------------
 
-    fn startAnim(app: *App, to: Rect) void {
+    pub fn startAnim(app: *App, to: Rect) void {
         app.anim = .{ .from = app.current, .to = to, .start_ns = app.clock.nowNs() };
         _ = w.SetTimer(app.hwnd.?, @intFromEnum(Timer.animate), 15, null);
     }
@@ -458,7 +471,7 @@ pub const App = struct {
         app.startAnim(snap.hiddenRect(app.shown, app.dock_edge, app.stripPx()));
     }
 
-    fn expand(app: *App) void {
+    pub fn expand(app: *App) void {
         if (!app.hidden) return;
         app.hidden = false;
         if (app.anim) |a| app.current = snap.animate(a.from, a.to, 1);
@@ -995,6 +1008,7 @@ pub const App = struct {
                 },
                 .housekeeping => app.housekeeping(),
                 .drag => app.onDragTimer(),
+                .smoke => if (app.smoke) |*sm| sm.step(app),
                 _ => return null,
             },
             w.WM_MOUSEMOVE => app.onMouseMove(),
@@ -1102,7 +1116,7 @@ fn monitorProc(mon: w.HMONITOR, _: ?w.HDC, _: *w.RECT, data: w.LPARAM) callconv(
 }
 
 /// All monitors, primary first. Never empty.
-fn monitors(buf: *[16]snap.Monitor) []const snap.Monitor {
+pub fn monitors(buf: *[16]snap.Monitor) []const snap.Monitor {
     var list: MonitorList = .{ .buf = buf };
     _ = w.EnumDisplayMonitors(null, null, monitorProc, @bitCast(@intFromPtr(&list)));
     if (list.len == 0) {

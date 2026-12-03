@@ -30,3 +30,9 @@ zig build test -Dtest-filter=snap                                  # 只跑名�
 - 界面：圆角半透明面板，跟随系统深浅色和强调色，带最近 60 秒的速度曲线，可选 CPU/内存条，支持每显示器 DPI。
 - 贴边：拖动时吸附到屏幕和工作区边缘；停靠在屏幕外侧边缘（没有任务栏、不与其他显示器相邻）时自动收起成一条细线，鼠标移上去滑出。
 - 配置：继续读写原来的 `config.ini` 和 `history_traffic.dat`，新增选项放在 `[zig]` 节里。
+
+## 真机 Windows 测试（GitHub Actions）
+
+`.github/workflows/zig-windows.yml` 在 windows-latest 上跑全部单元测试（每个模块单独列出结果）、构建 Debug 和 ReleaseSmall，
+再用 `TrafficMonitor.exe --smoke-test <目录>` 启动真实窗口自检（显示、切换详细信息、150% DPI、贴边收起和滑出、切换主题，退出时检查泄漏）。
+前一步失败不影响后面的步骤。只在手动触发或提交信息含 `[windows-ci]`（里程碑完成）时运行。
