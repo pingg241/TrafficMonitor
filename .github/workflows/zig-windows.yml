@@ -369,6 +369,19 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+      # Only pass the exact ReleaseSmall executable that passed all checks.
+      # Never attach test plugins, dumps, or logs to a public release.
+      - name: Upload tested release binary and runtime files
+        if: inputs.version != '' && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v5
+        with:
+          name: trafficmonitor-zig-tested-x64
+          path: |
+            out-release/bin/TrafficMonitor.exe
+            out-release/bin/pawnio/
+          retention-days: 5
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
         with:
