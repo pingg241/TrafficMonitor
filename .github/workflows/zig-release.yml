@@ -329,7 +329,8 @@ jobs:
             $latest = gh api "repos/$env:REPO/releases/latest" --jq .tag_name
             if ($latest -eq $env:TAG) { Write-Output "::notice title=latest::$latest" }
             else { Write-Output "::error title=latest::GitHub's latest release is '$latest', not $env:TAG"; $failed = $true }
-            zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dversion=1.0.0 -p out-old
+            zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall "-Dversion=1.0.0" -p out-old
+            if ($LASTEXITCODE -ne 0) { throw "Could not build the old-version update probe." }
             $line = ''
             for ($i = 0; $i -lt 5; $i++) {
               $p = Start-Process out-old\bin\TrafficMonitor.exe -ArgumentList '--update-test', $env:REPO -Wait -PassThru -RedirectStandardError update-old.log
