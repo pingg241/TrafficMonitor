@@ -131,14 +131,14 @@ jobs:
       run:
         shell: pwsh
     env:
-      REPO: \${{ github.repository }}
-      TAG: \${{ needs.prepare.outputs.tag }}
-      VERSION: \${{ needs.prepare.outputs.version }}
-      SOURCE_SHA: \${{ needs.prepare.outputs.sha }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: \${{ needs.prepare.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v6
@@ -216,11 +216,11 @@ jobs:
     permissions:
       contents: write
     env:
-      REPO: \${{ github.repository }}
-      TAG: \${{ needs.prepare.outputs.tag }}
-      SOURCE_SHA: \${{ needs.prepare.outputs.sha }}
-      DRAFT: \${{ needs.prepare.outputs.draft }}
-      PRERELEASE: \${{ needs.prepare.outputs.prerelease }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+      DRAFT: ${{ needs.prepare.outputs.draft }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
       - uses: actions/download-artifact@v6
         with:
@@ -229,7 +229,7 @@ jobs:
 
       - name: Create the release
         env:
-          GH_TOKEN: \${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $name = "TrafficMonitor-$env:TAG-x64.zip"
           $zip = "dist/$name"
@@ -260,21 +260,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      GH_TOKEN: \${{ github.token }}
-      REPO: \${{ github.repository }}
-      TAG: \${{ needs.prepare.outputs.tag }}
-      DRAFT: \${{ needs.prepare.outputs.draft }}
-      PRERELEASE: \${{ needs.prepare.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      DRAFT: ${{ needs.prepare.outputs.draft }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v5
         if: needs.prepare.outputs.prerelease == 'false'
         with:
-          ref: \${{ needs.prepare.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - uses: mlugg/setup-zig@v2
         if: needs.prepare.outputs.prerelease == 'false'
         with:
-          version: \${{ env.ZIG_VERSION }}
+          version: ${{ env.ZIG_VERSION }}
 
       # A published release: downloads the assets back and checks the
       # checksum, then, unless it is a pre-release, builds an older version
