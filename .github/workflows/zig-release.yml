@@ -12,6 +12,10 @@ name: Zig release
 # Workflow changes also rehearse on the same-repository Zig PR.
 # Manual dispatch requires this workflow on the default branch.
 #
+# To publish without an existing tag, bump build.zig.zon and add release
+# notes, then push the version commit on the Zig branch with [zig-publish].
+# That exact commit is tested and packaged before the job creates the tag.
+#
 # The selected commit first goes through the whole Windows test workflow on
 # both runners, with the tag's version built in. Its steps all run even
 # when one fails, but any failure stops the release. The release itself
@@ -54,7 +58,8 @@ jobs:
   prepare:
     if: >-
       github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, '[zig-package]')) ||
+      (github.event_name == 'push' &&
+       (contains(github.event.head_commit.message, '[zig-package]') || contains(github.event.head_commit.message, '[zig-publish]'))) ||
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.head_ref == 'claude/zig-rewrite-myt18l')
@@ -66,6 +71,7 @@ jobs:
       prerelease: ${{ steps.check.outputs.prerelease }}
       draft: ${{ steps.check.outputs.draft }}
       preview: ${{ steps.check.outputs.preview }}
+      create_tag: ${{ steps.check.outputs.create_tag }}
     steps:
       # The version must be one the update check can compare
       # (src/core/update.zig: v, 1 to 4 numbers, optional -suffix of letters,
@@ -78,15 +84,21 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PUBLISH_REQUEST: ${{ contains(github.event.head_commit.message, '[zig-publish]') }}
           DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
         run: |
           set -euo pipefail
           preview=false
+          create_tag=false
           if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$ZIG_BRANCH" ]]; then
             preview=true
             sha="$SOURCE_SHA"
             zon=$(gh api "repos/$REPO/contents/build.zig.zon?ref=$sha" -H 'Accept: application/vnd.github.raw+json')
             TAG=v$(sed -nE 's/^ *\.version = "([^"]+)",$/\1/p' <<< "$zon")
+            if [[ "$GITHUB_EVENT_NAME" == push && "$PUBLISH_REQUEST" == true ]]; then
+              preview=false
+              create_tag=true
+            fi
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){0,3}(-[A-Za-z0-9.]+)?$ ]]; then
             echo "::error title=release::tag '$TAG' is not a version like v2.1.0 or v2.1.0-beta.1"; exit 1
@@ -97,7 +109,15 @@ jobs:
             if (( ${#n} > 5 || 10#$n > 65535 )); then echo "::error title=release::$n in '$TAG' is above 65535"; exit 1; fi
           done
           if [[ "$preview" == false ]]; then
-            sha=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha) || { echo "::error title=release::tag $TAG not found"; exit 1; }
+            if [[ "$create_tag" == true ]]; then
+              refs=$(git ls-remote --refs "https://github.com/$REPO.git" "refs/tags/$TAG")
+              if [[ -n "$refs" ]]; then
+                echo "::error title=release::tag $TAG already exists and is left alone"; exit 1
+              fi
+              gh api "repos/$REPO/contents/.github/release-notes/$TAG.md?ref=$sha" --silent
+            else
+              sha=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha) || { echo "::error title=release::tag $TAG not found"; exit 1; }
+            fi
             zig_head=$(gh api "repos/$REPO/git/ref/heads/$ZIG_BRANCH" --jq .object.sha)
             ancestry=$(gh api "repos/$REPO/compare/$sha...$zig_head" --jq .status)
             if [[ "$ancestry" != identical && "$ancestry" != ahead ]]; then
@@ -112,7 +132,7 @@ jobs:
           draft=false; [[ "$DRAFT" == true ]] && draft=true
           {
             echo "tag=$TAG"; echo "version=$version"; echo "sha=$sha"
-            echo "prerelease=$prerelease"; echo "draft=$draft"; echo "preview=$preview"
+            echo "prerelease=$prerelease"; echo "draft=$draft"; echo "preview=$preview"; echo "create_tag=$create_tag"
           } >> "$GITHUB_OUTPUT"
           echo "::notice title=release::$TAG ($version) at $sha, draft $draft, pre-release $prerelease"
 
@@ -221,6 +241,7 @@ jobs:
       SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
       DRAFT: ${{ needs.prepare.outputs.draft }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      CREATE_TAG: ${{ needs.prepare.outputs.create_tag }}
     steps:
       - uses: actions/download-artifact@v6
         with:
@@ -237,20 +258,31 @@ jobs:
           if ((Get-Content dist/SHA256SUMS.txt -Raw).TrimEnd() -cne "$hash  $name") {
             throw "The tested release archive does not match SHA256SUMS.txt."
           }
-          $current = gh api "repos/$env:REPO/commits/refs/tags/$env:TAG" --jq .sha
-          if ($LASTEXITCODE -ne 0 -or $current -ne $env:SOURCE_SHA) {
-            throw "Tag $env:TAG no longer points to the tested commit $env:SOURCE_SHA."
+          if ($env:CREATE_TAG -eq 'true') {
+            $refs = git ls-remote --refs "https://github.com/$env:REPO.git" "refs/tags/$env:TAG"
+            if ($LASTEXITCODE -ne 0 -or $refs) { throw "Could not confirm tag $env:TAG is unused." }
+            $tagFlags = @('--target', $env:SOURCE_SHA)
+          } else {
+            $current = gh api "repos/$env:REPO/commits/refs/tags/$env:TAG" --jq .sha
+            if ($LASTEXITCODE -ne 0 -or $current -ne $env:SOURCE_SHA) {
+              throw "Tag $env:TAG no longer points to the tested commit $env:SOURCE_SHA."
+            }
+            $tagFlags = @('--verify-tag')
           }
           # Checked again right before, in case another run made one.
           $tags = gh api "repos/$env:REPO/releases?per_page=100" --paginate --jq '.[].tag_name'
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=release::could not list releases"; exit 1 }
           if ($tags -contains $env:TAG) { Write-Output "::error title=release::a release for $env:TAG already exists; it is left alone"; exit 1 }
-          $flags = @('--verify-tag', '--title', "TrafficMonitor $env:TAG", '--notes-file', 'dist\notes.md')
+          $flags = $tagFlags + @('--title', "TrafficMonitor $env:TAG", '--notes-file', 'dist\notes.md')
           if ($env:DRAFT -eq 'true') { $flags += '--draft' }
           if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease'; $flags += '--latest=false' }
           elseif ($env:DRAFT -ne 'true') { $flags += '--latest' }
           gh release create $env:TAG $zip dist\SHA256SUMS.txt -R $env:REPO @flags
           if ($LASTEXITCODE -ne 0) { Write-Output "::error title=release::gh release create failed"; exit 1 }
+          if ($env:DRAFT -ne 'true') {
+            $actual = gh api "repos/$env:REPO/commits/refs/tags/$env:TAG" --jq .sha
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA) { throw "Published tag does not match the tested commit." }
+          }
           $kind = if ($env:DRAFT -eq 'true') { 'draft' } elseif ($env:PRERELEASE -eq 'true') { 'pre-release' } else { 'latest release' }
           Write-Output "::notice title=release::$env:TAG created as $kind"
 
