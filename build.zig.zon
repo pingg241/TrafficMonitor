@@ -1,6 +1,6 @@
 .{
     .name = .trafficmonitor,
-    .version = "2.0.0",
+        .version = "2.0.1",
     .fingerprint = 0xfd625221f0ac5629,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "src", "res", "third_party" },
