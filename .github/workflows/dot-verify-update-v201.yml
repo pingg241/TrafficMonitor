@@ -1,0 +1,40 @@
+name: Verify v2.0.1 update discovery
+
+on:
+  push:
+    branches: ['dot/verify-update-v2.0.1']
+    paths: ['.github/workflows/dot-verify-update-v201.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  update-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 5aad21e1f6f6cf0c3f463e56ea2d17e8f06eb20d
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Verify the existing release is offered to an older build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = 'pingg241/TrafficMonitor'
+          $latest = gh api "repos/$repo/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -ne 0 -or $latest -ne 'v2.0.1') { throw "Unexpected latest release: $latest" }
+
+          zig build --color off -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall "-Dversion=1.0.0" -p out-old
+          if ($LASTEXITCODE -ne 0) { throw "Could not build the old-version probe." }
+
+          $p = Start-Process out-old\bin\TrafficMonitor.exe -ArgumentList '--update-test', $repo -Wait -PassThru -RedirectStandardError update-old.log
+          $line = (Get-Content update-old.log -ErrorAction SilentlyContinue) -join ' / '
+          Write-Output "Probe exit $($p.ExitCode): $line"
+          if ($p.ExitCode -ne 0 -or $line -notmatch 'newer release v2\.0\.1(?:\s|$)') {
+            throw "Probe did not confirm that v2.0.1 is offered to a build marked 1.0.0."
+          }
